@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Classroom attendance</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/capture-engine.js" defer></script>
+  <script src="/capture-ui.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="/" aria-label="Classroom attendance home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Classroom attendance</span></a>
+    <div class="connection"><span id="connection-dot" class="dot"></span><span id="connection-text">Connecting…</span></div>
+  </header>
+  <main>
+    <section id="auth-view" class="auth-layout">
+      <aside class="intro">
+        <span class="eyebrow">ONE CLASSROOM. ONE CHECK-IN.</span>
+        <h1>Start with<br> your registered<br> browser.</h1>
+        <p class="intro-copy">Sign in to see your classes and the current session. Your account stays linked to the browser you register.</p>
+        <div class="intro-note"><span class="note-icon" aria-hidden="true">↗</span><div><strong>Changed phones or cleared browser data?</strong><p>Contact your administrator to register your browser again.</p></div></div>
+        <p class="intro-foot">Student · Lecturer · Administrator</p>
+      </aside>
+      <div class="auth-card">
+        <div class="tabs" role="tablist" aria-label="Account access">
+          <button id="login-tab" type="button" role="tab" aria-selected="true" aria-controls="login-panel" class="selected">Sign in</button>
+          <button id="enroll-tab" type="button" role="tab" aria-selected="false" aria-controls="enroll-panel">Register browser</button>
+        </div>
+        <div id="switch-state" class="browser-state" role="status" aria-live="polite" hidden></div>
+        <div id="login-panel" role="tabpanel" aria-labelledby="login-tab">
+          <div class="card-heading"><span class="mini-icon" aria-hidden="true">↳</span><h2>Welcome back</h2><p>Use your account and the browser registered to it.</p></div>
+          <form id="login-form">
+            <label for="login-name">Account ID</label><input id="login-name" name="username" autocomplete="username" required maxlength="64" placeholder="Your student or staff ID">
+            <label for="login-password">Password</label><input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="128" placeholder="Enter your password">
+            <div id="key-state" class="browser-state">Checking this browser…</div>
+            <button id="login-button" class="primary wide" type="submit">Sign in <span aria-hidden="true">→</span></button>
+          </form>
+          <p class="small-note">Accounts are provided by your administrator. Sign-in lasts 30 minutes. This browser cannot switch to another account during the first five minutes.</p>
+        </div>
+        <div id="enroll-panel" role="tabpanel" aria-labelledby="enroll-tab" hidden>
+          <div class="card-heading"><span class="mini-icon" aria-hidden="true">+</span><h2>Register this browser</h2><p>Use the invitation provided by your administrator. Keep using this browser for future sign-ins.</p></div>
+          <form id="enroll-form">
+            <label for="enroll-name">Account ID</label><input id="enroll-name" autocomplete="username" required maxlength="64">
+            <label for="enroll-password">Password</label><input id="enroll-password" type="password" autocomplete="current-password" required maxlength="128">
+            <label for="enroll-token">Enrollment invitation</label><input id="enroll-token" autocomplete="off" spellcheck="false" required maxlength="256" placeholder="Paste the invitation from your administrator">
+            <button id="enroll-button" class="primary wide" type="submit">Register browser</button>
+          </form>
+          <p class="small-note">Invitations expire after ten minutes. Your private browser credential is kept on this browser.</p>
+        </div>
+        <div id="auth-message" class="message" role="status" aria-live="polite" hidden></div>
+      </div>
+    </section>
+
+    <section id="workspace" class="workspace" hidden>
+      <div class="workspace-top"><div><span id="role-label" class="eyebrow"></span><h1 id="welcome-title">Your workspace</h1><p id="workspace-subtitle" class="muted"></p></div><div class="session-tools"><span class="session-clock">Sign-in <strong id="session-countdown">30:00</strong></span><span class="session-clock">Account switch <strong id="switch-countdown">Available</strong></span><button id="renew-button" class="secondary" type="button">Renew sign-in</button><button id="logout-button" class="ghost" type="button">Sign out</button></div></div>
+      <div id="global-message" class="message" role="status" aria-live="polite" hidden></div>
+      <div id="role-navigation" class="workspace-nav" aria-label="Workspace sections"></div>
+      <div id="workspace-content"></div>
+    </section>
+  </main>
+  <footer>Use the same registered browser each time. Your administrator can help with account or browser access.</footer>
+  <dialog id="renew-dialog">
+    <form id="renew-form"><h2>Renew your sign-in</h2><p>Your browser registration stays the same. Enter your password to start another 30-minute session. The separate account-switch timer continues.</p><label for="renew-password">Password</label><input id="renew-password" type="password" autocomplete="current-password" required maxlength="128"><div id="renew-message" class="message" role="status" hidden></div><div class="actions"><button id="renew-cancel" class="secondary" type="button">Cancel</button><button class="primary" type="submit">Renew sign-in</button></div></form>
+  </dialog>
+</body>
+</html>
