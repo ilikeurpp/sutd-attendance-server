@@ -30,8 +30,30 @@ class AppConfig:
     min_score_raw: float = 0.5
     database_url: str | None = field(default=None, repr=False)
     database_require_tls: bool = True
+    capture_v2_enabled: bool = False
+    capture_v2_storage_ready: bool = False
+    capture_v2_storage_bytes: int = 4 * 1024 * 1024 * 1024
+    capture_v2_model_id: str | None = None
+    capture_v2_rule_id: str | None = None
+    capture_v2_device_id: str = "pi-classroom-01"
+    capture_v2_wait_seconds: int = 300
+    capture_v2_upload_seconds: int = 180
+    capture_v2_tail_seconds: float = .5
+    capture_v2_min_score_raw: float = .5
 
     def __post_init__(self):
+        if (type(self.capture_v2_enabled) is not bool or type(self.capture_v2_storage_ready) is not bool
+                or type(self.capture_v2_storage_bytes) is not int or not 33554432 <= self.capture_v2_storage_bytes <= 68719476736
+                or type(self.capture_v2_wait_seconds) is not int or not 1 <= self.capture_v2_wait_seconds <= 300
+                or type(self.capture_v2_upload_seconds) is not int or not 1 <= self.capture_v2_upload_seconds <= 600
+                or type(self.capture_v2_tail_seconds) not in (int,float) or not math.isfinite(self.capture_v2_tail_seconds) or not 0 <= self.capture_v2_tail_seconds <= 5
+                or type(self.capture_v2_min_score_raw) not in (int,float) or not math.isfinite(self.capture_v2_min_score_raw) or not 0 <= self.capture_v2_min_score_raw <= 1):
+            raise ValueError("Choose bounded capture v2 resource/timing/raw-score settings")
+        for value in (self.capture_v2_model_id, self.capture_v2_rule_id):
+            if value is not None and (not isinstance(value,str) or not re.fullmatch(r"[a-f0-9]{64}", value)):
+                raise ValueError("Capture v2 identity must be an actual SHA256")
+        if not isinstance(self.capture_v2_device_id,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.capture_v2_device_id):
+            raise ValueError("Invalid capture v2 classroom device ID")
         parsed = urlsplit(self.origin)
         if (parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username
                 or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}):
@@ -70,7 +92,7 @@ class AppConfig:
             raise ValueError("Playback mode must be disabled, browser_development or pi_alsa")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_,:=.\-]{0,79}", self.alsa_device):
             raise ValueError("Choose one explicit ALSA device name")
-        if self.playback_mode == "pi_alsa" and not self.capture_enabled:
+        if self.playback_mode == "pi_alsa" and not (self.capture_enabled or self.capture_v2_enabled):
             raise ValueError("Pi playback requires enabled capture")
         if self.playback_mode == "browser_development" and (not self.capture_enabled or host not in {"127.0.0.1", "localhost", "::1"}):
             raise ValueError("Browser development playback requires enabled capture at a loopback origin")
@@ -108,6 +130,16 @@ class AppConfig:
             raise ValueError("Set ATTENDANCE_ORIGIN to the approved HTTPS origin (or explicit loopback development origin)")
         root = Path(__file__).resolve().parents[1]
         return cls(origin=origin, database_path=Path(os.environ.get("ATTENDANCE_DB", root / "private" / "attendance.sqlite3")),
+                   capture_v2_enabled=os.environ.get("ATTENDANCE_V2_ENABLED") == "1",
+                   capture_v2_storage_ready=os.environ.get("ATTENDANCE_V2_STORAGE_READY") == "1",
+                   capture_v2_storage_bytes=int(os.environ.get("ATTENDANCE_V2_STORAGE_BYTES", str(4*1024*1024*1024))),
+                   capture_v2_model_id=os.environ.get("ATTENDANCE_V2_MODEL_ID") or None,
+                   capture_v2_rule_id=os.environ.get("ATTENDANCE_V2_RULE_ID") or None,
+                   capture_v2_device_id=os.environ.get("ATTENDANCE_PI_DEVICE_ID", "pi-classroom-01"),
+                   capture_v2_wait_seconds=int(os.environ.get("ATTENDANCE_V2_WAIT_SECONDS", "300")),
+                   capture_v2_upload_seconds=int(os.environ.get("ATTENDANCE_V2_UPLOAD_SECONDS", "180")),
+                   capture_v2_tail_seconds=float(os.environ.get("ATTENDANCE_V2_TAIL_SECONDS", "0.5")),
+                   capture_v2_min_score_raw=float(os.environ.get("ATTENDANCE_V2_MIN_SCORE_RAW", "0.5")),
                    database_url=os.environ.get("DATABASE_URL") or None,
                    development_http=os.environ.get("ATTENDANCE_DEV_HTTP") == "1",
                    web_dir=Path(os.environ["ATTENDANCE_WEB_DIR"]) if os.environ.get("ATTENDANCE_WEB_DIR") else None,

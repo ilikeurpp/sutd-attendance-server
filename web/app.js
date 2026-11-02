@@ -121,7 +121,9 @@
     return refreshPromise;
   }
   function clearSession(text = "") {
-    state.dispose?.(); state.dispose = null;
+    const previousAccount = state.user?.id, previousExpiry = state.expires;
+    state.dispose?.("session-ended"); state.dispose = null;
+    window.AttendanceRoundsV2?.clearAccount(previousAccount, previousExpiry).catch(() => {});
     state.epoch += 1;
     state.revision += 1;
     viewVersion += 1;
@@ -144,11 +146,15 @@
     const epoch = state.epoch;
     const controller = new AbortController();
     pending.add(controller);
-    const timer = setTimeout(() => controller.abort(), 50000);
+    const abort = () => controller.abort();
+    options.signal?.addEventListener("abort", abort, { once: true });
+    if (options.signal?.aborted) controller.abort();
+    const timeout = Number.isFinite(options.timeoutMs) ? Math.max(1000, Math.min(50000, options.timeoutMs)) : 50000;
+    const timer = setTimeout(abort, timeout);
     try {
       const response = await fetch(path, {
         method, credentials: "same-origin", cache: "no-store", signal: controller.signal,
-        headers: { ...(method === "GET" ? {} : { "Content-Type": options.raw ? "audio/wav" : "application/json", "X-CSRF-Token": state.csrf || "" }), ...(state.user ? { "X-Account-ID": state.user.id } : {}), ...options.headers },
+        headers: { ...(method === "GET" ? {} : { "Content-Type": options.raw ? options.contentType || "audio/wav" : "application/json", "X-CSRF-Token": state.csrf || "" }), ...(state.user ? { "X-Account-ID": state.user.id } : {}), ...options.headers },
         body: body === undefined ? undefined : options.raw ? body : JSON.stringify(body),
       });
       if (response.ok && options.binary) {
@@ -172,17 +178,18 @@
           clearSession("The signed-in account changed. Refreshing your current account…");
           queueMicrotask(() => refreshContext());
         }
-        if (response.status === 401 && state.user && !path.startsWith("/api/auth/")) clearSession("Your session ended. Sign in again using this registered browser.");
+        if (response.status === 401 && state.user && data.error?.code === "authentication_required") clearSession("Your session ended. Sign in again using this registered browser.");
         const error = new Error(data.error?.message || "This action could not be completed.");
         error.code = data.error?.code;
+        error.status = response.status;
         throw error;
       }
       return data;
     } catch (error) {
-      if (error.name === "AbortError") throw new Error("The request was cancelled or timed out. Check your connection before trying again.");
+      if (error.name === "AbortError") { const cancelled = new Error("The request was cancelled or timed out. Check your connection before trying again."); cancelled.name = "AbortError"; throw cancelled; }
       if (error instanceof TypeError) throw new Error("Cannot reach the attendance server. Check your connection.");
       throw error;
-    } finally { clearTimeout(timer); pending.delete(controller); }
+    } finally { clearTimeout(timer); options.signal?.removeEventListener("abort", abort); pending.delete(controller); }
   }
   function tabs(tab) {
     const login = tab === "login";
@@ -218,9 +225,17 @@
   function setSession(data, authenticated = false) {
     if (authenticated) state.revision += 1;
     const changed = state.user?.id !== data.user.id;
+    const expires = data.expires_at || data.session_expires_at;
+    const renewed = state.user && !changed && state.expires !== expires;
     if (changed && state.user) clearSession();
+    if (renewed) {
+      state.dispose?.("session-renewal"); state.dispose = null;
+      window.AttendanceRoundsV2?.clearAccount(state.user.id, state.expires).catch(() => {});
+      state.epoch += 1; viewVersion += 1; state.nav = null;
+      for (const controller of pending) controller.abort();
+    }
     state.user = data.user;
-    state.expires = data.expires_at || data.session_expires_at;
+    state.expires = expires;
     state.clockOffset = data.server_time - Date.now() / 1000;
     state.switchLock = data.account_switch_lock || null;
     $("auth-view").hidden = true;
@@ -248,6 +263,9 @@
       keyState();
       if (data.user) setSession(data);
       else if (state.user) clearSession("Your sign-in ended in another tab. Sign in again using this registered browser.");
+      const cleanupRevision = state.revision, cleanupAccount = state.user?.id, cleanupExpiry = state.expires;
+      window.AttendanceRoundsV2?.cleanupSession(cleanupAccount, cleanupExpiry, data.server_time,
+        () => state.revision === cleanupRevision && state.user?.id === cleanupAccount && state.expires === cleanupExpiry).catch(() => {});
     } catch (error) {
       if (revision !== state.revision) return;
       $("connection-dot").className = "dot error";
@@ -348,7 +366,7 @@
     openView(choices[0][0], choices[0][2]);
   }
   async function openView(id, render) {
-    state.dispose?.(); state.dispose = null;
+    state.dispose?.("view-change"); state.dispose = null;
     state.nav = id; message("global-message", ""); const version = ++viewVersion;
     $("role-navigation").querySelectorAll("button").forEach(el => el.classList.toggle("active", el.dataset.view === id));
     $("workspace-content").replaceChildren(node("p", "Loading…", "muted"));
@@ -356,21 +374,35 @@
   }
   const current = version => version === viewVersion && Boolean(state.user);
   function roundContext(version) {
-    const accountId = state.user.id, epoch = state.epoch;
-    const valid = () => current(version) && state.user?.id === accountId && state.epoch === epoch;
+    const accountId = state.user.id, epoch = state.epoch, sessionExpiry = state.expires;
+    const valid = () => current(version) && state.user?.id === accountId && state.epoch === epoch && state.expires === sessionExpiry && state.expires > Date.now()/1000 + state.clockOffset;
     const assertCurrent = () => { if (!valid()) throw new Error("This attendance view ended. Open the current class before continuing."); };
     return { host: $("workspace-content"), current: valid,
       request: (...args) => { assertCurrent(); return request(...args); },
       sign: async challenge => { assertCurrent(); const signature = await signCapture(challenge); assertCurrent(); return signature; },
       account: () => state.user, remaining: () => state.expires - (Date.now()/1000 + state.clockOffset),
-      dispose: callback => { if (valid()) state.dispose = callback; else callback(); },
+      sessionExpiresAt: () => state.expires,
+      dispose: callback => { if (valid()) state.dispose = callback; else callback("session-ended"); },
       review: (id,refresh) => { assertCurrent(); return operation("Review attendance", [
         {name:"present",label:"Attendance after lecturer review",type:"select",choices:[{value:"true",label:"Present"},{value:"false",label:"Absent"}]},reason],
         body => { assertCurrent(); return request(`/api/lecturer/captures/${id}/manual`,"POST",{present:body.present === "true",reason:body.reason}); },refresh); },
       reviewStudent: (lessonId,studentId,refresh) => { assertCurrent(); return operation("Review lesson attendance", [
         {name:"present",label:"Attendance after lecturer review",type:"select",choices:[{value:"true",label:"Present"},{value:"false",label:"Absent"}]},reason],
         body => { assertCurrent(); return request(`/api/lecturer/lessons/${lessonId}/attendance/${studentId}/manual`,"POST",{present:body.present === "true",reason:body.reason}); },refresh); },
-      notify: (text,type="") => message("global-message",text,type) };
+      notify: (text,type="") => { if (valid()) message("global-message",text,type); } };
+  }
+  async function attendanceView(version, role, lesson) {
+    const ctx = roundContext(version);
+    let info;
+    try { info = await ctx.request("/api/v2/info"); }
+    catch (error) { if (error.status !== 404) throw error; }
+    if (!ctx.current()) return;
+    if (info && typeof info.enabled !== "boolean") throw new Error("The server returned an unreadable capture configuration.");
+    if (info?.enabled) {
+      if (!window.AttendanceRoundsV2) throw new Error("Reload this page to load the whole-record capture interface.");
+      return window.AttendanceRoundsV2[role](ctx, lesson, info);
+    }
+    return window.AttendanceRounds[role](ctx, lesson);
   }
   async function people(version) {
     const data = await request("/api/admin/users"); if (!current(version)) return;
@@ -422,7 +454,7 @@
     const [classesData, lessons] = await Promise.all([request("/api/lecturer/classes"), request("/api/lecturer/lessons")]); if (!current(version)) return;
     const content = $("workspace-content"); content.replaceChildren(heading("Class sessions", "Open a session for students in your assigned class.", () => openView("sessions", teacherSessions)));
     const cards = node("div", null, "cards");
-    lessons.lessons.forEach(lesson => { const card = node("div", null, "class-card"); card.append(node("span", lesson.state, `status ${lesson.state}`), node("h3", lesson.title), node("p", lesson.class_name)); card.append(button(lesson.state === "open" ? "Attendance sound" : "Review attendance", () => openView("sessions", value => window.AttendanceRounds.teacher(roundContext(value),lesson)))); if (lesson.state === "open") { card.append(button("Close session", () => operation(`Close ${lesson.title}`, [reason], body => request(`/api/lecturer/lessons/${lesson.id}/close`, "POST", body), () => openView("sessions", teacherSessions)))); } cards.append(card); });
+    lessons.lessons.forEach(lesson => { const card = node("div", null, "class-card"); card.append(node("span", lesson.state, `status ${lesson.state}`), node("h3", lesson.title), node("p", lesson.class_name)); card.append(button(lesson.state === "open" ? "Attendance sound" : "Review attendance", () => openView("sessions", value => attendanceView(value,"teacher",lesson)))); if (lesson.state === "open") { card.append(button("Close session", () => operation(`Close ${lesson.title}`, [reason], body => request(`/api/lecturer/lessons/${lesson.id}/close`, "POST", body), () => openView("sessions", teacherSessions)))); } cards.append(card); });
     content.append(lessons.lessons.length ? cards : empty("No sessions yet", "Open a session below after your class roster is ready."));
     const panel = node("div", null, "panel"); panel.style.marginTop = "24px"; panel.append(node("h3", "Open a class session"));
     if (!classesData.classes.length) panel.append(node("p", "Ask your administrator to assign a class to your account.", "muted"));
@@ -443,7 +475,7 @@
     const content = $("workspace-content"); content.replaceChildren(heading("My classes", "Open sessions and your attendance in previous sessions.", () => openView("sessions", studentSessions)));
     if (!data.lessons.length) { content.append(empty("No class sessions yet", "When your lecturer opens a session, it will appear here. Contact your administrator if your class enrollment needs updating.")); return; }
     const cards = node("div", null, "cards");
-    data.lessons.forEach(lesson => { const card = node("div", null, "class-card"); const join = button(lesson.state === "open" ? "Open session" : "View attendance", async () => { join.disabled = true; try { if (lesson.state === "open") await request(`/api/lessons/${lesson.id}/enter`, "POST", {}); await openView("sessions", value => window.AttendanceRounds.student(roundContext(value),lesson)); } catch (error) { message("global-message", error.message, "error"); } finally { join.disabled = false; } }); card.append(node("span", lesson.state === "open" ? "Open session" : "Closed session", "status"), node("h3", lesson.class_name), node("p", lesson.title), join); cards.append(card); }); content.append(cards);
+    data.lessons.forEach(lesson => { const card = node("div", null, "class-card"); const join = button(lesson.state === "open" ? "Open session" : "View attendance", async () => { join.disabled = true; try { if (lesson.state === "open") await request(`/api/lessons/${lesson.id}/enter`, "POST", {}); await openView("sessions", value => attendanceView(value,"student",lesson)); } catch (error) { message("global-message", error.message, "error"); } finally { join.disabled = false; } }); card.append(node("span", lesson.state === "open" ? "Open session" : "Closed session", "status"), node("h3", lesson.class_name), node("p", lesson.title), join); cards.append(card); }); content.append(cards);
   }
   async function profile(version) {
     const data = await request("/api/me"); if (!current(version)) return;
@@ -477,10 +509,13 @@
       await storedCredentials(key); state.keys.set(key.loginName, key); notifyTabs("credential"); $("enroll-form").reset(); $("login-name").value = key.loginName; keyState(); tabs("login"); message("auth-message", "This browser is registered for this account. Sign in with its password.", "success");
     }, "auth-message");
   });
-  $("logout-button").addEventListener("click", async () => { try { await request("/api/auth/logout", "POST", {}); clearSession(); notifyTabs("authentication"); await bootstrap(); } catch (error) { message("global-message", error.message, "error"); } });
-  $("renew-button").addEventListener("click", () => { message("renew-message", ""); $("renew-password").value = ""; $("renew-dialog").showModal(); });
+  $("logout-button").addEventListener("click", async () => { state.dispose?.("session-ended"); state.dispose = null; window.AttendanceRoundsV2?.clearAccount(state.user?.id,state.expires).catch(() => {}); try { await request("/api/auth/logout", "POST", {}); clearSession(); notifyTabs("authentication"); await bootstrap(); } catch (error) { message("global-message", error.message, "error"); } });
+  async function allowRenewal() {
+    if (await window.AttendanceRoundsV2?.hasPendingWork(state.user?.id)) throw new Error("Send or cancel your retained whole recording before renewing sign-in. It belongs to this current session.");
+  }
+  $("renew-button").addEventListener("click", async () => { try { await allowRenewal(); message("renew-message", ""); $("renew-password").value = ""; $("renew-dialog").showModal(); } catch (error) { message("global-message",error.message,"error"); } });
   $("renew-cancel").addEventListener("click", () => $("renew-dialog").close());
-  $("renew-form").addEventListener("submit", event => { event.preventDefault(); busy(event.currentTarget, async () => { if (!state.user) throw new Error("Sign in again to renew your session."); const result = await authenticate(state.user.login_name, $("renew-password").value, "reauthenticate"); $("renew-dialog").close(); $("renew-password").value = ""; setSession(result, true); notifyTabs("authentication"); message("global-message", "Your sign-in has been renewed for 30 minutes. Its separate account-switch timer is shown above.", "success"); }, "renew-message"); });
+  $("renew-form").addEventListener("submit", event => { event.preventDefault(); busy(event.currentTarget, async () => { if (!state.user) throw new Error("Sign in again to renew your session."); await allowRenewal(); const result = await authenticate(state.user.login_name, $("renew-password").value, "reauthenticate"); $("renew-dialog").close(); $("renew-password").value = ""; setSession(result, true); notifyTabs("authentication"); message("global-message", "Your sign-in has been renewed for 30 minutes. Its separate account-switch timer is shown above.", "success"); }, "renew-message"); });
   $("login-name").addEventListener("input", keyState);
   accountChannel?.addEventListener("message", event => {
     if (event.data?.type === "authentication") refreshContext(true);
@@ -488,7 +523,8 @@
   });
   window.addEventListener("focus", () => refreshContext());
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refreshContext(); });
-  window.addEventListener("pagehide", () => { state.dispose?.(); for (const controller of pending) controller.abort(); });
+  window.addEventListener("pagehide", () => { state.dispose?.("pagehide"); state.dispose = null; viewVersion += 1; state.nav = null; for (const controller of pending) controller.abort(); });
+  window.addEventListener("pageshow", event => { if (event.persisted) refreshContext(); });
   setInterval(updateClock, 1000);
   (async () => { try { await reloadCredentials(); if (state.keys.size === 1) $("login-name").value = state.keys.keys().next().value; } catch (error) { message("auth-message", error.message, "error"); } keyState(); await bootstrap(); })();
 })();

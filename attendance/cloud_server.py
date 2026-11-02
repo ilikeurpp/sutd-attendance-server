@@ -22,8 +22,10 @@ def create_cloud_app(config=None, *, bridge_token=None, worker_autostart=True):
     config = config or AppConfig.from_env()
     if not config.database_url and not config.development_http:
         raise ValueError("Heroku requires its managed DATABASE_URL; local SQLite is not durable cloud storage")
-    if not config.capture_enabled or config.playback_mode != "pi_alsa" or config.model_bundle_manifest is not None:
-        raise ValueError("Cloud capture uses the separate Pi worker; enable capture/pi_alsa without a local model path")
+    if (not (config.capture_enabled or config.capture_v2_enabled)
+            or (not config.capture_v2_enabled and config.playback_mode != "pi_alsa")
+            or config.model_bundle_manifest is not None):
+        raise ValueError("Cloud capture requires V1 pi_alsa or explicit V2 selection, without a local model path")
     if os.environ.get("WEB_CONCURRENCY", "1") != "1":
         raise ValueError("This prototype requires exactly one web process")
     store = Store(config)
@@ -107,6 +109,8 @@ def create_cloud_app(config=None, *, bridge_token=None, worker_autostart=True):
         value = await worker_body(request)
         return response(await run_in_threadpool(bridge.complete, value))
 
+    from .bridge_v2_api import install_bridge_routes
+    install_bridge_routes(app, portal.state.capture_v2, bridge._secret, worker_body)
     app.mount("/", portal)
     return app
 

@@ -179,7 +179,7 @@ class AuthService:
         actor = self.principal(session_token, {"id": browser_id}, required=False)
         with self.store.connection() as db:
             switch_lock = self._switch_lock(db, browser_id)
-        response = {"mode": "m2_capture" if self.config.capture_enabled else "m1_foundation", **self.features(), "origin": self.config.origin,
+        response = {"mode": "m2_capture" if self._capture_active() else "m1_foundation", **self.features(), "origin": self.config.origin,
                     "key_namespace": "acoustic-attendance-v1", "csrf_token": csrf_token, "server_time": now,
                     "user": self.user_view(actor.user) if actor else None,
                     "session_expires_at": actor.expires_at if actor else None,
@@ -216,7 +216,7 @@ class AuthService:
             user = self._authorized(db, actor)
             switch_lock = self._switch_lock(db, actor.browser_id)
         return {"user": self.user_view(user), "expires_at": actor.expires_at, "server_time": self.now(),
-                "account_switch_lock": switch_lock, "mode": "m2_capture" if self.config.capture_enabled else "m1_foundation", **self.features()}
+                "account_switch_lock": switch_lock, "mode": "m2_capture" if self._capture_active() else "m1_foundation", **self.features()}
 
     def _invitation(self, db, user_id):
         user = self._user(db, user_id)
@@ -669,18 +669,26 @@ class AuthService:
         except Exception as exc:
             return self._runtime_unavailable(type(exc).__name__ + ":")
 
+    def _capture_active(self):
+        # Explicit V2 selection replaces V1, including its fail-closed disabled
+        # state while storage/model configuration is incomplete.
+        if self.config.capture_v2_enabled:
+            return bool(getattr(self.capture_runtime,"configured",False))
+        return self.config.capture_enabled
+
     def features(self):
-        return {"audio_capture_enabled": self.config.capture_enabled,
-                "automatic_verification_enabled": self.config.capture_enabled and self.runtime_availability()["available"]}
+        active=self._capture_active()
+        return {"audio_capture_enabled": active,
+                "automatic_verification_enabled": active and self.runtime_availability()["available"]}
 
     def _capture_enabled(self):
-        if not self.config.capture_enabled:
+        if not self._capture_active():
             raise AppError(409, "capture_disabled", "Capture is disabled on this server")
 
     def capture_info(self, actor):
         with self.store.connection() as db:
             self._authorized(db, actor)
-        return {"mode": "m2_capture", "capture_enabled": self.config.capture_enabled,
+        return {"mode": "m2_capture", "capture_enabled": self._capture_active(),
                 "playback_mode": self.config.playback_mode, "runtime": self.runtime_availability(), "min_score_raw": self.config.min_score_raw,
                 "limits": {"max_seconds": 12, "max_bytes": CAPTURE_MAX_BYTES, "sample_rates": list(CAPTURE_RATES),
                            "ready_fresh_seconds": 15, "armed_seconds": 60, "upload_seconds": 45},
@@ -1216,7 +1224,7 @@ class AuthService:
             with self.store.transaction() as db:
                 self._capture_cleanup(db)
                 db.execute("UPDATE capture_attempts SET status='queued',lease_token=NULL,lease_until=NULL WHERE status='processing' AND lease_until<=?", (self.now(),))
-                row = db.execute("SELECT * FROM capture_attempts WHERE status='queued' ORDER BY received_at,id LIMIT 1").fetchone()
+                row = db.execute("SELECT * FROM capture_attempts WHERE status='queued' AND wav_bytes IS NOT NULL ORDER BY received_at,id LIMIT 1").fetchone()
                 if row is None:
                     return False
                 capture_id, audio, lease = row["id"], row["wav_bytes"], uuid.uuid4().hex
