@@ -81,9 +81,27 @@ def checked_text(value: str, label: str, maximum: int = 240) -> str:
 
 
 def login_name(value: str) -> str:
+    if isinstance(value, str) and "@" in value:
+        return email_address(value)
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{2,63}", value):
-        raise AppError(422, "invalid_input", "Login name must have 3–64 letters, digits, dots, underscores or hyphens")
+        raise AppError(422, "invalid_input", "Enter a valid email address or an existing account ID")
     return value.lower()
+
+
+def email_address(value: str) -> str:
+    """Conservative ordinary ASCII mailbox syntax, without a school-domain rule."""
+    if not isinstance(value, str) or not 3 <= len(value.strip()) <= 254:
+        raise AppError(422, "invalid_email", "Enter a valid email address")
+    value = value.strip().lower()
+    if not value.isascii() or value.count("@") != 1:
+        raise AppError(422, "invalid_email", "Enter a valid email address")
+    local, domain = value.split("@")
+    labels = domain.split(".")
+    if (not 1 <= len(local) <= 64 or local.startswith(".") or local.endswith(".") or ".." in local
+            or not re.fullmatch(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+", local)
+            or len(labels) < 2 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)):
+        raise AppError(422, "invalid_email", "Enter a valid email address")
+    return value
 
 
 def checked_password(value: str) -> str:

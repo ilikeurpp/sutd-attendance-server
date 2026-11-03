@@ -1,78 +1,228 @@
-# SUTD attendance — Heroku portal
+# SUTD attendance — candidate Heroku portal with whole-record capture
 
-This is the cloud website/API variant for the owner-created app **sutd-attendance**, at **https://sutd-attendance-bddd96522da2.herokuapp.com/**. Accounts, browser enrollment, the submission queue and attendance records use Heroku PostgreSQL. AI decoding and the classroom speaker stay on **Lucas Pi 5**. The Pi connects outward over HTTPS; this arrangement does not require a Pi public IP, inbound port or Cloudflare Tunnel.
+This candidate updates the **existing** `sutd-attendance` app at
+`https://sutd-attendance-bddd96522da2.herokuapp.com`. Keep its existing managed
+PostgreSQL database, accounts, passwords, enrolled browser keys, classes and
+attendance history. Do not create another database or run administrator bootstrap
+for an already working installation. AI inference and classroom playback remain
+on Lucas Pi 5; the Pi connects outward to this HTTPS address.
 
-This source package contains no model-training datasets, evaluation reports, test cases, preloaded accounts, attendance records, installation keys or trained model weights. The separate Pi installation already contains the model in its encrypted bundle. Keep this source in an owner-controlled **private** repository. The deployment process does not make a claim about classroom accuracy or Raspberry Pi speed.
+This folder is the website/API source. It must contain no training audio,
+datasets, tests, evaluation reports, real databases, invitation tokens, private
+keys or model weights. The updated Pi runtime is distributed separately in an
+owner-authorized encrypted package. The old Pi runtime cannot decode the new
+variable-position recording protocol simply by changing its server address.
 
-## 1. Keep the existing database
+## Activation gate and preserved default
 
-The owner reports the app's **Heroku Postgres Essential 0** add-on is provisioned. Check that exactly one such add-on appears in Resources. Heroku attaches its private connection string as `DATABASE_URL`; leave that value managed by Heroku. Do not paste it into source code, this document or a chat.
+`ATTENDANCE_V2_ENABLED=0` is the default. This keeps the original V1 capture flow.
+The new whole-record flow requires **all** of the following before activation:
 
-The proposed Basic web server is US$7/month and Essential0 is US$5/month at the preparation date, before other usage/taxes. The US$312 student allocation applies at at most US$13/month for24months, not312 spendable in one month. Other services/one-off commands also consume account usage. Confirm the actual invoice/offer; no zero-card-charge guarantee is made.
+- An updated Pi worker and verified temporal model/rule export with matching
+  exact identities on the Pi and server.
+- Verified database capacity and a deliberately configured raw recording budget.
+  Setting a logical budget does not allocate extra managed database storage.
+- Browser, native Pi audio, stop-event recovery and actual workload checks.
+  Software tests and generated-noise accuracy are not physical classroom or
+  100-student throughput measurements.
 
-## 2. Prepare Lucas Pi 5 and its separate transport credential
+If V2 is enabled but storage or model configuration is missing, the UI reports
+it as unavailable. It does not silently accept V1 submissions in a V2 round.
+Explicit V2 selection replaces the legacy capture flag: V2 can run with
+`ATTENDANCE_CAPTURE_ENABLED=0` once its own gates pass. Microphone headers,
+feature flags, readiness, uploads and cloud admission use that same selection.
+When selected V2 is unconfigured, an enabled legacy flag does not bypass it.
+This document does not authorize live activation, purchases or deployment.
+The receiver remains an experimental candidate for supervised engineering
+trials with lecturer review, rather than an accepted unattended classroom
+release. Keep both V2 activation gates off until a deliberate trial is approved.
 
-Use the companion **attendance_pi_bridge_20261030** package and its README. It requires the existing Bookworm/Python3.11 installation to have completed. It reuses that exact encrypted model and Cloudflare startup authorization; no re-encryption or Worker registry change is needed.
+## Existing Heroku configuration
 
-The companion instructions create a separate random private `/etc/sutd-attendance/bridge.token`. Copy its value privately to the Heroku config var `ATTENDANCE_BRIDGE_TOKEN`. This token is for the cloud-Pi connection. The existing `device.pem` and Cloudflare AES/signing secrets stay out of Heroku and out of the source repository.
+Keep the existing `DATABASE_URL` supplied by Heroku and the existing private
+`ATTENDANCE_BRIDGE_TOKEN`. Do not print either value or commit them to GitHub.
+Keep `device.pem` and Cloudflare AES/signing secrets on the authorized Pi/owner
+side; they do not belong in the cloud repository.
 
-## 3. Set configuration in the existing Heroku app
-
-Open Settings → Reveal Config Vars. Set the following names and values. This configuration must be supplied manually for an existing app: uploading `app.json` does not apply its values to an existing GitHub-connected app.
+The exact homepage may be opened from an external link as a top-level browser
+document. Cross-site API calls, embedded frames and state-changing requests
+remain blocked. Use the configured HTTPS origin; the navigation exception does
+not permit a different Host or a mismatched Origin header.
 
 | Name | Value |
 | --- | --- |
 | `ATTENDANCE_ORIGIN` | `https://sutd-attendance-bddd96522da2.herokuapp.com` |
-| `ATTENDANCE_BRIDGE_TOKEN` | Value from the Pi's private bridge.token file |
 | `ATTENDANCE_PI_DEVICE_ID` | `pi-classroom-01` |
 | `ATTENDANCE_CAPTURE_ENABLED` | `1` |
 | `ATTENDANCE_PLAYBACK_MODE` | `pi_alsa` |
-| `ATTENDANCE_MIN_SCORE_RAW` | `0.5` |
 | `WEB_CONCURRENCY` | `1` |
-| `OPENBLAS_NUM_THREADS` | `1` |
-| `OMP_NUM_THREADS` | `1` |
-| `MKL_NUM_THREADS` | `1` |
+| `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `1` |
+| `ATTENDANCE_MIN_SCORE_RAW` | `0.5` for the unchanged V1 rule |
+| `ATTENDANCE_V2_ENABLED` | `0` until the gates above pass |
+| `ATTENDANCE_V2_STORAGE_READY` | `0` until actual storage is verified |
+| `ATTENDANCE_V2_STORAGE_BYTES` | Logical reservation budget; default `4294967296` |
+| `ATTENDANCE_V2_MODEL_ID` | Exact SHA256 of the final exported manifest file |
+| `ATTENDANCE_V2_RULE_ID` | Exact SHA256 of the final operating rule file |
+| `ATTENDANCE_V2_MIN_SCORE_RAW` | Default `0.5`; a new raw score, not a calibrated probability |
+| `ATTENDANCE_V2_WAIT_SECONDS` | Default `300`; maximum `300` |
+| `ATTENDANCE_V2_UPLOAD_SECONDS` | Default `180` after confirmed playback finish |
+| `ATTENDANCE_V2_TAIL_SECONDS` | Default `0.5` of real recorded sound after observed finish |
 
-Keep the automatically supplied `DATABASE_URL`. Do not set local model/interpreter paths on Heroku. The model and raw cutoff remain the accepted baseline;0.5 is a raw decision score, not50percent calibrated correctness. One web process is required for this prototype's queue, rates and start-up policies. PostgreSQL connections are bounded to12 per process to leave room within the20connection test plan.
+Use the separately supplied owner upgrade guide for the verified model and rule
+IDs. In the Pi ZIP's public `locked-v2/launch.json`, `model_manifest_sha256`
+must equal `ATTENDANCE_V2_MODEL_ID`. The encrypted runtime manifest is inside
+the payload; there is no outer `model_identity.json` file in the Pi ZIP.
+The provided operating rule ID is
+`f5eb652831322576b3af338ec4158fd888de0f4eddec0ea7ef420f8b3bffe528`.
+Never use an invented hash or the old fixed-slot model identity. Changing a
+cutoff affects subsequently prepared rounds, whose cutoff is immutable and
+included in the student's signed seal payload. A cutoff of `0.5` does not mean
+50 percent probability of correctness. Real classroom calibration is still
+required.
 
-## 4. Upload only this cloud folder to a private repository
+Do not set a local model path on Heroku. Exactly one web process is required.
+PostgreSQL connections remain bounded to 12 per process; bounded upload/sealing
+slots can return a retry response under load. Changing app.json alone does not
+update config vars on an existing GitHub-connected app.
 
-Create an owner-controlled private GitHub repository, for example `sutd-attendance-server`. Upload **the contents of this folder at the repository root**, including `.python-version`, `Procfile`, `requirements.txt`, `signal_contract.json`, `attendance/` and `web/`. Do not nest them one extra folder level. Do not upload the older Pi ZIP, credential, database, owner work folder or training assets.
+At 48 kHz, 330 seconds of mono PCM16 occupies 31,680,000 bytes per student
+before the 44-byte WAV header. A cohort of 100 can reserve about 3.17 GB of raw
+bytes before PostgreSQL/WAL/backup overhead; at 32 kHz it is about 2.11 GB.
+The default 4 GiB reservation budget is **not proof** the current add-on has
+that much free capacity. The server refuses a reservation if the configured
+budget or 100-active-recording limit is reached. A cancelled recording keeps
+its audit/result identity but releases its raw byte reservation; use a fresh
+round to record again after cancellation.
 
-In Heroku → Deploy, connect GitHub, authorize access to that private repository and select its branch. Review the source/configuration before **Deploy Branch**. This starts a billed runtime if a web dyno is enabled. Select **Basic** for the initial proposed test arrangement; no Redis, worker dyno, third-party add-on or cloud AI service is required. Do not enable automatic deploys initially.
+For an initial supervised one-student trial, an owner can choose a logical
+budget of `33554432` bytes (32 MiB), which admits one full 330-second recording
+at any supported rate. First confirm that actual free database capacity covers
+that raw allocation **plus** database/WAL overhead and existing data. Increase
+the cohort/budget only after measuring actual usage and confirming capacity;
+do not turn on the storage-ready flag solely because a config value was saved.
 
-Python is selected by `.python-version` as3.12; Heroku supplies the current supported patch. The Procfile binds to Heroku's `PORT` through the cloud server entry point. Access logging is disabled. Cloud-side numerical libraries render the existing challenge; they do not execute neural inference.
+## Email sign-in and password recovery
 
-## 5. Start the Pi worker
+New accounts use their email address to sign in. Existing account identifiers
+continue to work until an administrator assigns an email in People. That update
+retains the account ID, registered browser, classes and attendance, but ends its
+sessions so the person signs in with the new address. Only an administrator can
+replace a registered browser. Changing or recovering a password retains it.
 
-After the cloud build is deployed and its config vars are set, follow the companion package's start command. With the Pi disconnected, the public login page can run, but `/health/ready` returns503 and automatic acoustic verification is unavailable. A current authenticated Pi heartbeat, exact model/rule identity and configured speaker are required before a lesson can broadcast and verify recordings. Speaker API availability is not an audibility guarantee.
+People can change their password in Your account by confirming their current
+password. A successful change ends every session for that account. Forgotten
+password recovery uses a six-digit emailed code valid for ten minutes and five
+attempts; requesting another code invalidates the earlier one. Recovery does not
+automatically sign the person in or register another browser.
 
-## 6. Create the first administrator
+Email delivery is **off by default**. Until a working SMTP service is configured,
+the page reports that email recovery is unavailable. No service has been
+provisioned and no sender credentials are included in this source. Configure
+these private environment variables only when ready to enable real delivery:
 
-Install/sign into the official [Heroku CLI](https://devcenter.heroku.com/articles/heroku-cli). Use a trusted operator terminal and run:
+| Name | Required value |
+| --- | --- |
+| `ATTENDANCE_RESET_EMAIL_ENABLED` | `1` to enable; otherwise leave off |
+| `ATTENDANCE_SMTP_HOST` | Your SMTP provider's hostname |
+| `ATTENDANCE_SMTP_PORT` | Provider's TLS port, normally `587` or `465` |
+| `ATTENDANCE_SMTP_MODE` | `starttls` for explicit TLS or `ssl` for implicit TLS |
+| `ATTENDANCE_SMTP_FROM` | Sender email approved by the provider |
+| `ATTENDANCE_SMTP_USERNAME`, `ATTENDANCE_SMTP_PASSWORD` | Provider credentials, both supplied or both absent |
+| `ATTENDANCE_PASSWORD_RESET_SECRET` | A separate random 32-byte secret encoded as 64 hexadecimal characters |
+
+Keep the reset secret stable across restarts and the same on every instance;
+changing it invalidates pending recovery codes. Do not reuse a database password,
+bridge token or Cloudflare encryption key. Delivery requires a provider that
+permits the chosen sender and a working network connection. TLS certificate
+verification is enforced. Actual delivery and provider configuration still need
+an owner-controlled test before enabling email recovery for students.
+
+Account changes add only two recovery tables and an index to the existing
+SQLite/PostgreSQL schema; they do not recreate users or replace the database.
+
+## Candidate deployment and data preservation
+
+Use the existing private repository. The repository root must contain
+`.python-version`, `Procfile`, `requirements.txt`, `signal_contract.json`,
+`attendance/` and `web/` directly. Upload only allowlisted runtime source;
+never upload the owner work directory or old Pi ZIP.
+
+When approved for deployment, finish/drain any current V1 round first. Keep V2
+disabled while updating the server and Pi. Normal startup checks the existing
+schema and adds separate versioned V2 tables transactionally; it does not reset
+old rows or browser keys. Unsupported schema markers fail closed. An explicit
+nonsecret schema/configuration check is:
 
 ```sh
-heroku login
-heroku run --app sutd-attendance "python -B -m attendance.cli check-config"
-heroku run --app sutd-attendance "python -B -m attendance.cli bootstrap-admin --login-name lucas-admin"
+heroku run --app sutd-attendance "python -B -m attendance.cli initialize"
 ```
 
-The second command initializes/checks the fresh PostgreSQL schema. Its `model_loaded:false` is expected because inference belongs to the Pi. Bootstrap prompts for a12–128character password and prints a private single-use invitation token valid for10minutes. Open the HTTPS website, choose **Register browser**, enter `lucas-admin`, that password and token, register, then sign in. No default password is shipped. One-off CLI commands are also billable Heroku compute usage.
+There is no `check-config` subcommand. Do not run `bootstrap-admin` or
+`reset-device` for a routine update. A normal server restart revokes active
+sessions as in the existing prototype; users sign in again using their enrolled
+browser. Passwords, registrations, five-minute account-switch records, classes
+and attendance history are preserved. Sessions remain 30 minutes and the
+separate account-switch block remains five minutes.
 
-Create lecturer/student accounts and browser invitations in the administrator portal. Existing30minute sessions, separate5minute account-switch block, one enrolled browser credential per account, and account/lesson locks remain enforced. This is browser credential binding, not physical-phone attestation.
+Only after final identity/storage validation should an owner deliberately set
+the V2 gates and start the matching Pi worker. Inspect `/health/ready` and the
+authenticated V2 information view. Readiness confirms current software/device
+state; it does not confirm a sound was audible in the classroom.
 
-If the invitation expires, deliberately issue a new one with:
+## Whole-record operation
 
-```sh
-heroku run --app sutd-attendance "python -B -m attendance.cli reset-device --login-name lucas-admin --reason supervised-recovery"
-```
+1. The lecturer creates/opens the existing class lesson and prepares a V2 round.
+2. Each student chooses Start listening. The browser reserves bounded storage,
+   captures the **whole** recording locally and reports real progressing frames.
+   Supported capture is mono PCM16 at 32/44.1/48 kHz. There is no file picker.
+3. The lecturer starts the ready cohort, then requests once-only Pi playback.
+   Only admitted reserved recordings can upload. Playback is refused if any
+   admitted recording cannot still cover the bounded playback job plus tail.
+4. The Pi acknowledges software playback completion durably. Completion is
+   separate from cancelling/closing the round. Phones observe the authenticated
+   completion and record the configured real tail; they need not stop at an
+   identical wall-clock instant. A missed event remains bounded by 330 seconds.
+5. The browser uploads immutable 262144-byte PCM chunks with identical retry
+   support, then signs the complete ordered manifest using its enrolled key.
+   The server binds it to account, browser, credential generation, original
+   session, round, model, rule and cutoff before queueing inference.
+6. The Pi downloads bounded binary WAV ranges, verifies the complete audio
+   digest, and runs one resident temporal model. It receives no expected code.
+   Python compares the decoded four digits with the private lesson code and
+   applies the round's raw cutoff. Unknown/incomplete/ambiguous/error results
+   require rejection or lecturer review; they do not become guessed matches.
 
-That clears this administrator's existing browser registration/sessions and preserves the password. Use a specific supervised reason during operation. Do not create another administrator merely to bypass recovery.
+The post-finish upload deadline is normally 180 seconds and never extends the
+original sign-in. A provisional deadline shown before completion is not a stop
+signal. The same admitted account/browser/session is required for new upload
+actions. An identical already accepted seal can recover its original receipt;
+the restricted signed receipt flow supports result recovery after sign-in
+expiry. Changing accounts, resetting a key or deactivating an account does not
+create another authorized recording.
 
-## Operation
+The worker renews a 90-second inference lease within a 900-second processing
+deadline. Lost inference workers can be fenced/released; physical playback is
+never automatically replayed. If completion is uncertain or playback fails,
+close the round and prepare a fresh one. Do not reuse an old recording or pad
+missing audio. Completed raw bytes are eligible for removal after one hour;
+expired/cancelled unsealed audio is released earlier, while bounded result and
+audit records remain. Cleanup runs on subsequent activity rather than promising
+an exact wall-clock deletion timer. Use PostgreSQL backups for durable records.
 
-The lecturer creates a class/lesson, enrols its students, prepares a round, asks students to start listening, then starts once-only Pi playback. Browser recordings are queued durably. The Pi receives only recording bytes for inference; the Python backend compares decoded digits against its private lesson code and enforces the signed raw cutoff. Lost/late playback is not automatically repeated; prepare a fresh round and provide lecturer help when needed. Automatic matches do not prove physical presence or prevent real-time relay.
+## Rollback and limitations
 
-View Heroku logs through More → View logs or `heroku logs --tail --app sutd-attendance`. Do not paste secret config values or private invitation/account data into shared logs. A normal dyno restart revokes active sessions and restarts pending inference processing as in the local prototype; captured state stays in PostgreSQL. Pi loss leaves jobs unavailable rather than marking attendance. Use Heroku Postgres backup facilities; the old local SQLite backup command is intentionally refused for cloud state.
+Keep the original cloud source and encrypted V1 Pi package. To roll back, stop
+admitting new recordings, finish or explicitly cancel open rounds, drain or
+resolve accepted V2 jobs, and stop the V2 Pi worker. Set `ATTENDANCE_V2_ENABLED=0`
+and restart with the matching original V1 worker. Do not run competing workers
+or reuse an unclosed V2 round. The additive V2 tables may remain in PostgreSQL;
+do not drop them or restore an older database over current attendance records.
 
-Native Pi/ALSA, actual managed-Heroku startup, real phones, network delays, durability and50/100student capacity must be checked on their actual targets. Local software checks are not a classroom measurement. The original Pi-only server is preserved for rollback; keep its old database and encrypted bundle. For the cloud arrangement, use the cloud account/attendance database as the authoritative state and avoid running both classroom roles together.
+Directly reverting to an older source revision while V2 jobs are active is
+unsupported. The candidate's V1 worker excludes V2 chunk-only jobs. Database
+durability does not make unuploaded phone-local recordings survive closing or
+clearing that browser. Backgrounding a phone can interrupt recording. Live
+relay and a compromised Pi/browser remain outside a claim of proven physical
+presence. Never log the private four-digit code or a deterministic playback
+audio hash; the small code space makes such hashes enumerable.
+

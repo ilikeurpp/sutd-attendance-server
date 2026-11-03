@@ -29,14 +29,14 @@ class Input(BaseModel):
 
 class ChallengeInput(Input):
     action: Literal["enrollment", "login", "reauthenticate"]
-    login_name: str = Field(min_length=3, max_length=64)
+    login_name: str = Field(min_length=3, max_length=254)
     lesson_id: str | None = Field(default=None, max_length=64)
     invitation_token: str | None = Field(default=None, max_length=128)
     public_jwk: dict[str, Any] | None = None
 
 
 class LoginInput(Input):
-    login_name: str = Field(min_length=3, max_length=64)
+    login_name: str = Field(min_length=3, max_length=254)
     password: str = Field(max_length=128)
     challenge_id: str = Field(min_length=1, max_length=128)
     signature: str = Field(min_length=1, max_length=256)
@@ -52,7 +52,8 @@ class ReasonInput(Input):
 
 
 class CreateUserInput(ReasonInput):
-    login_name: str = Field(min_length=3, max_length=64)
+    email: str | None = Field(default=None, min_length=3, max_length=254)
+    login_name: str | None = Field(default=None, min_length=3, max_length=254)
     display_name: str = Field(min_length=1, max_length=100)
     role: Literal["student", "lecturer", "admin"]
     password: str = Field(min_length=12, max_length=128)
@@ -60,6 +61,25 @@ class CreateUserInput(ReasonInput):
 
 class ResetPasswordInput(ReasonInput):
     password: str = Field(min_length=12, max_length=128)
+
+
+class AccountEmailInput(ReasonInput):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class OwnPasswordInput(Input):
+    current_password: str = Field(max_length=128)
+    new_password: str = Field(min_length=12, max_length=128)
+
+
+class PasswordResetRequestInput(Input):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class PasswordResetCompleteInput(Input):
+    request_id: str = Field(min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]+$")
+    code: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
+    new_password: str = Field(min_length=12, max_length=128)
 
 
 class ActiveInput(ReasonInput):
@@ -126,7 +146,7 @@ def app_error_response(exc):
                           retry_after_seconds=getattr(exc, "retry_after_seconds", None))
 
 
-def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None, playback_builder=None, worker_autostart=True, hub_player=None) -> FastAPI:
+def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None, playback_builder=None, worker_autostart=True, hub_player=None, mail_sender=None) -> FastAPI:
     config = config or AppConfig.from_env()
     if capture_runtime is None and config.model_bundle_manifest is not None:
         try:
@@ -139,10 +159,10 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
     if hub_player is None and config.playback_mode == "pi_alsa":
         from .hub_audio import AlsaHubPlayer
         hub_player = AlsaHubPlayer(config.alsa_device)
-    service = AuthService(config, clock, capture_runtime=capture_runtime, playback_builder=playback_builder, hub_player=hub_player)
+    service = AuthService(config, clock, capture_runtime=capture_runtime, playback_builder=playback_builder, hub_player=hub_player, mail_sender=mail_sender)
     @asynccontextmanager
     async def lifespan(app):
-        if worker_autostart:
+        if worker_autostart and not config.capture_v2_enabled:
             service.start_capture_worker()
         try:
             yield
@@ -151,6 +171,7 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
             if callable(getattr(capture_runtime, "close", None)):
                 capture_runtime.close()
             service.stop_capture_worker()
+            service.password_recovery.close()
     app = FastAPI(title="Acoustic attendance", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.service, app.state.store, app.state.config = service, service.store, config
     slots = threading.BoundedSemaphore(150)
@@ -200,7 +221,7 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
         upload_slot = False
         try:
             raw_headers = request.scope.get("headers", [])
-            for field in (b"host", b"origin", b"x-csrf-token", b"x-account-id", b"content-length", b"x-capture-id", b"x-capture-challenge", b"x-capture-signature"):
+            for field in (b"host", b"origin", b"sec-fetch-site", b"sec-fetch-mode", b"sec-fetch-dest", b"x-csrf-token", b"x-account-id", b"content-length", b"x-capture-id", b"x-capture-challenge", b"x-capture-signature", b"x-chunk-sha256"):
                 if sum(k.lower() == field for k, _ in raw_headers) > 1:
                     raise AppError(400, "invalid_request", "Duplicate request protection headers are not accepted")
             if sum(len(k) + len(v) for k, v in raw_headers) > 16384:
@@ -210,22 +231,31 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
             origin = request.headers.get("origin")
             if origin is not None and origin != config.origin:
                 raise AppError(403, "unexpected_origin", "Use this portal's own page")
-            if request.headers.get("sec-fetch-site") == "cross-site":
+            # External links may open only the inert top-level homepage.
+            # Metadata absent altogether keeps older-browser compatibility;
+            # a cross-site claim requires both navigation/document markers.
+            homepage_navigation = (request.method == "GET" and request.url.path == "/"
+                                   and request.headers.get("sec-fetch-mode") == "navigate"
+                                   and request.headers.get("sec-fetch-dest") == "document")
+            if request.headers.get("sec-fetch-site") == "cross-site" and not homepage_navigation:
                 raise AppError(403, "cross_site_request", "Cross-site requests are not accepted")
+            if config.capture_v2_enabled and (request.url.path.startswith(("/api/rounds/","/api/lecturer/rounds/")) or re.fullmatch(r"/api/lecturer/lessons/[^/]+/rounds",request.url.path)):
+                raise AppError(409,"capture_version","Use the explicitly configured whole-record capture flow")
             if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
                 request.state.hash_deadline = time.monotonic() + (20 if config.database_url else 40)
                 if origin != config.origin:
                     raise AppError(403, "unexpected_origin", "A same-origin portal request is required")
                 capture_path = request.method == "POST" and re.fullmatch(r"/api/rounds/[^/]+/captures", request.url.path) is not None
                 raw_capture = request.method == "POST" and re.fullmatch(r"/api/rounds/[a-f0-9]{32}/captures", request.url.path) is not None
+                v2_chunk = request.method == "PUT" and re.fullmatch(r"/api/v2/recordings/[a-f0-9]{32}/chunks/[0-9]+", request.url.path) is not None
                 if capture_path and not raw_capture:
                     raise AppError(422, "invalid_round", "Use the exact capture round address provided by the portal")
                 content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                if content_type != ("audio/wav" if raw_capture else "application/json"):
+                if content_type != ("audio/wav" if raw_capture else "application/octet-stream" if v2_chunk else "application/json"):
                     raise AppError(415, "wav_required" if raw_capture else "json_required", "Use the portal's expected request media format")
                 context(request, mutation=True)
-                limit = CAPTURE_MAX_BYTES if raw_capture else 16384
-                if raw_capture:
+                limit = CAPTURE_MAX_BYTES if raw_capture else 262144 if v2_chunk else 16384
+                if raw_capture or v2_chunk:
                     service._capture_enabled()
                     request.state.capture_actor = checked_principal(request)
                     if request.state.capture_actor.user["role"] != "student":
@@ -264,7 +294,8 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Permissions-Policy"] = ("microphone=(self), camera=()" if config.capture_enabled else "microphone=(), camera=()")
+        microphone_enabled = service._capture_active()
+        response.headers["Permissions-Policy"] = ("microphone=(self), camera=()" if microphone_enabled else "microphone=(), camera=()")
         response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         if config.secure_cookies:
             response.headers["Strict-Transport-Security"] = "max-age=31536000"
@@ -272,17 +303,18 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
 
     @app.get("/health/live")
     def live():
-        return {"status": "ok", "stage": "M2" if config.capture_enabled else "M1"}
+        return {"status": "ok", "stage": "M2" if config.capture_enabled or config.capture_v2_enabled else "M1"}
 
     @app.get("/health/ready")
     def ready():
         with service.store.connection() as db:
             if db.execute("SELECT version FROM schema_version").fetchone()[0] != service.store.schema_version:
                 raise AppError(503, "database_unavailable", "Account storage is unavailable")
-        value = {"status": "ready", "stage": "M2" if config.capture_enabled else "M1",
-                 "readiness_scope": "database_and_model" if config.capture_enabled else "manual_only",
+        capture_requested=config.capture_enabled or config.capture_v2_enabled
+        value = {"status": "ready", "stage": "M2" if capture_requested else "M1",
+                 "readiness_scope": "database_and_model" if capture_requested else "manual_only",
                  **service.features()}
-        if config.capture_enabled and not value["automatic_verification_enabled"]:
+        if capture_requested and not value["automatic_verification_enabled"]:
             value["status"] = "not_ready"
             value["error"] = {"code": "acoustic_unavailable",
                               "message": "The configured acoustic service is unavailable; contact the operator"}
@@ -341,6 +373,26 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
     def me(request: Request):
         return service.me(actor(request))
 
+    @app.post("/api/me/password")
+    def own_password(data: OwnPasswordInput, request: Request):
+        value = service.change_own_password(actor(request), data.current_password, data.new_password,
+                                            hash_deadline=request.state.hash_deadline)
+        response = JSONResponse(value)
+        response.delete_cookie(config.cookie_name("session"), path="/", secure=config.secure_cookies, httponly=True, samesite="strict")
+        return response
+
+    @app.post("/api/auth/password-reset/request")
+    def request_password_reset(data: PasswordResetRequestInput, request: Request):
+        return service.password_recovery.request(context(request), data.email, ip(request))
+
+    @app.post("/api/auth/password-reset/complete")
+    def complete_password_reset(data: PasswordResetCompleteInput, request: Request):
+        value = service.password_recovery.complete(context(request), data.request_id, data.code, data.new_password)
+        response = JSONResponse(value)
+        # Recovery never authenticates or changes a registered browser key.
+        response.delete_cookie(config.cookie_name("session"), path="/", secure=config.secure_cookies, httponly=True, samesite="strict")
+        return response
+
     @app.get("/api/admin/users")
     def users(request: Request):
         return service.list_users(actor(request))
@@ -352,6 +404,10 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
     @app.post("/api/admin/users/{user_id}/invitation")
     def invitation(user_id: str, data: ReasonInput, request: Request):
         return service.invite_user(actor(request), user_id, data.reason)
+
+    @app.put("/api/admin/users/{user_id}/email")
+    def account_email(user_id: str, data: AccountEmailInput, request: Request):
+        return service.set_email(actor(request), user_id, data.email, data.reason)
 
     @app.post("/api/admin/users/{user_id}/device-reset")
     def device_reset(user_id: str, data: ReasonInput, request: Request):
@@ -558,10 +614,14 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
     @app.get("/capture-engine.js")
     @app.get("/capture-worklet.js")
     @app.get("/capture-ui.js")
+    @app.get("/capture-v2.js")
+    @app.get("/capture-v2-engine.js")
     def capture_javascript(request: Request):
         path = config.web_dir / request.url.path.lstrip("/")
         if not path.is_file():
             raise HTTPException(404)
         return FileResponse(path, media_type="text/javascript")
 
+    from .capture_v2_api import install_routes
+    install_routes(app, service, actor)
     return app

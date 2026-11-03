@@ -16,7 +16,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Local account, database and backup administration")
     commands = parser.add_subparsers(dest="command", required=True)
     initial = commands.add_parser("bootstrap-admin", help="Create the first administrator and supervised browser invitation")
-    initial.add_argument("--login-name", required=True)
+    initial.add_argument("--email", "--login-name", dest="login_name", required=True,
+                         help="Administrator email address (the sign-in identifier)")
     initial.add_argument("--display-name", default="Administrator")
     reset = commands.add_parser("reset-device", help="Trusted local recovery after identity verification")
     reset.add_argument("--login-name", required=True)
