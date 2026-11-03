@@ -407,3 +407,20 @@ html:has(body.liquid-ui),.liquid-ui,.liquid-ui *{
 .liquid-ui .table-wrap tbody td>span:not(.status){display:inline-block;max-width:100%;padding:3px 8px;border-radius:8px;background:rgba(255,255,255,.35);color:#244b40;font-weight:600;line-height:1.45}
 .liquid-ui .table-wrap tbody td>div>strong{display:table;width:fit-content;max-width:100%;padding:3px 8px;border-radius:8px;background:rgba(255,255,255,.35);color:#244b40;font-weight:650;line-height:1.45}
 .liquid-ui .table-wrap tbody td>div>.subtle{padding:3px 8px;background:rgba(255,255,255,.35);color:#244b40;font-weight:600;line-height:1.45}
+
+/* Match existing small white text backings to the normal secondary buttons.
+   Only the backing colour changes; text and whole-pane material stay intact. */
+.liquid-ui #role-label,
+.liquid-ui .class-card>.eyebrow,
+.liquid-ui label,
+.liquid-ui .info-item>span,
+.liquid-ui .info-item>strong,
+.liquid-ui .session-clock,
+.liquid-ui td .subtle,
+.liquid-ui .table-wrap tbody td>span:not(.status),
+.liquid-ui .table-wrap tbody td>div>strong,
+.liquid-ui .table-wrap tbody td>div>.subtle{background:rgba(255,255,255,.78)}
+
+/* field() groups are nested divs in these dialogs. Direct form-input margins
+   do not apply, so leave 18px only between adjacent real field groups. */
+.liquid-ui dialog.operation-dialog form>div:has(>label)+div:has(>label){margin-top:18px}
