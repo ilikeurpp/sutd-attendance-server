@@ -433,6 +433,44 @@
     }
     return window.AttendanceRounds[role](ctx, lesson);
   }
+  function confirmAccountState(user, version) {
+    const actorId = state.user?.id, epoch = state.epoch, targetId = user.id;
+    const activate = !user.active, verb = activate ? "Reactivate" : "Deactivate";
+    const valid = () => current(version) && state.user?.id === actorId && state.epoch === epoch;
+    if (!valid()) return;
+    const dialog = node("dialog", null, "operation-dialog"), form = node("form"), error = node("div", null, "message error");
+    dialog.setAttribute("aria-label", `${verb} account`); error.setAttribute("role", "alert"); error.hidden = true;
+    const description = `${user.display_name} (${user.email || user.login_name})`;
+    form.append(node("h2", `${verb} account?`), node("p", activate ? `Reactivate ${description}?` : `${description} will be signed out and unable to sign in.`));
+    const controls = node("div", null, "actions"), cancel = button("Cancel", () => dialog.close());
+    const confirm = node("button", verb, activate ? "primary" : "secondary danger"); confirm.type = "submit";
+    controls.append(cancel, confirm); form.append(error, controls); dialog.append(form); document.body.append(dialog);
+    dialog.addEventListener("close", () => { form.reset(); dialog.remove(); });
+    let submitting = false;
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (submitting || !dialog.open || !dialog.isConnected) return;
+      if (!valid()) { dialog.close(); return; }
+      submitting = true; error.hidden = true; cancel.disabled = true; confirm.disabled = true;
+      let failed = false;
+      try {
+        await request(`/api/admin/users/${targetId}/active`, "POST", {
+          active: activate,
+          reason: activate ? "Administrator confirmed account reactivation" : "Administrator confirmed account deactivation",
+        });
+        if (!valid()) { dialog.close(); return; }
+        dialog.close(); await openView("people", people);
+      } catch (err) {
+        if (valid() && dialog.open) { error.textContent = err.message; error.hidden = false; failed = true; }
+      } finally {
+        submitting = false;
+        if (!valid()) dialog.close();
+        else if (dialog.open) { cancel.disabled = false; confirm.disabled = false; if (failed) confirm.focus(); }
+      }
+    });
+    dialog.showModal();
+  }
+
   async function people(version) {
     const data = await request("/api/admin/users"); if (!current(version)) return;
     const content = $("workspace-content"); content.replaceChildren(heading("People", "Accounts and access.", () => openView("people", people)));
@@ -449,7 +487,7 @@
         if (result.sign_in_required) { clearSession(); notifyTabs("authentication"); await bootstrap(); message("auth-message", "Email changed. Sign in with your new email.", "success"); }
         else { await openView("people", people); message("global-message", "Email updated. The account holder must sign in again.", "success"); }
       })));
-      actions.append(button(user.active ? "Deactivate" : "Reactivate", () => operation(`${user.active ? "Deactivate" : "Reactivate"}: ${user.login_name}`, [reason], body => request(`/api/admin/users/${user.id}/active`, "POST", { ...body, active: !user.active }), () => openView("people", people)), user.active ? "secondary danger" : "secondary"));
+      actions.append(button(user.active ? "Deactivate" : "Reactivate", () => confirmAccountState(user, version), user.active ? "secondary danger" : "secondary"));
       return [name, user.role, user.credential_enrolled ? "Completed" : "Needs setup", user.active ? "Active" : "Inactive", actions];
     });
     content.append(rows.length ? table(["Person", "Role", "Access", "Account", "Actions"], rows) : empty("No accounts", "Create an account below."));
