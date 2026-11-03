@@ -98,6 +98,17 @@ CREATE TABLE IF NOT EXISTS attendance_decisions(
  actor_id TEXT NOT NULL REFERENCES users(id), recorded_at REAL NOT NULL,
  PRIMARY KEY(lesson_id,student_id)
 );
+CREATE TABLE IF NOT EXISTS password_reset_limits(
+ scope_hash TEXT PRIMARY KEY, window_started REAL NOT NULL, request_count INTEGER NOT NULL,
+ last_requested REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS password_reset_tokens(
+ token_hash TEXT PRIMARY KEY, email_hash TEXT NOT NULL, user_id TEXT REFERENCES users(id),
+ browser_id TEXT NOT NULL, code_hash TEXT NOT NULL, generation INTEGER NOT NULL,
+ created_at REAL NOT NULL, expires_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ consumed_at REAL
+);
+CREATE INDEX IF NOT EXISTS password_reset_email ON password_reset_tokens(email_hash,created_at);
 """
 
 

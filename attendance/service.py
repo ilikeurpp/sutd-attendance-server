@@ -16,7 +16,7 @@ import uuid
 from .config import AppConfig
 from .db import Store
 from .security import (AppError, BoundedPasswords, RateLimits, b64encode, canonical,
-                       checked_text, digest, login_name as normalize_login_name, public_key, token, verify_proof)
+                       checked_text, digest, email_address, login_name as normalize_login_name, public_key, token, verify_proof)
 
 
 FLAGS = {"automatic_verification_enabled": False, "audio_capture_enabled": False}
@@ -74,7 +74,7 @@ class Principal:
 
 
 class AuthService:
-    def __init__(self, config: AppConfig, clock=None, *, revoke_on_start=True, capture_runtime=None, playback_builder=None, hub_player=None):
+    def __init__(self, config: AppConfig, clock=None, *, revoke_on_start=True, capture_runtime=None, playback_builder=None, hub_player=None, mail_sender=None):
         self.config = config
         self.capture_runtime = capture_runtime
         self.hub_player = hub_player
@@ -93,6 +93,8 @@ class AuthService:
         self.passwords = BoundedPasswords()
         self.rates = RateLimits()
         self.dummy_hash = self.passwords.hash("unavailable-" + token())
+        from .password_email import PasswordRecovery
+        self.password_recovery = PasswordRecovery(self, mail_sender)
         if revoke_on_start:
             with self.store.transaction() as db:
                 db.execute("UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL", (self.now(),))
@@ -107,6 +109,7 @@ class AuthService:
     @staticmethod
     def user_view(row):
         return {"id": row["id"], "login_name": row["login_name"], "display_name": row["display_name"],
+                "email": row["login_name"] if "@" in row["login_name"] else None,
                 "role": row["role"], "active": bool(row["active"]),
                 "credential_enrolled": bool(row["key_fingerprint"]), "credential_generation": row["generation"]}
 
@@ -180,6 +183,8 @@ class AuthService:
         with self.store.connection() as db:
             switch_lock = self._switch_lock(db, browser_id)
         response = {"mode": "m2_capture" if self._capture_active() else "m1_foundation", **self.features(), "origin": self.config.origin,
+                    "email_login_enabled": True, "password_change_enabled": True,
+                    "password_reset_email_enabled": self.password_recovery.available,
                     "key_namespace": "acoustic-attendance-v1", "csrf_token": csrf_token, "server_time": now,
                     "user": self.user_view(actor.user) if actor else None,
                     "session_expires_at": actor.expires_at if actor else None,
@@ -230,7 +235,7 @@ class AuthService:
         return {"token": raw, "expires_at": expiry, "login_name": user["login_name"]}
 
     def bootstrap_admin(self, login_name, password, display_name="Administrator"):
-        name = normalize_login_name(login_name)
+        name = email_address(login_name)
         label = checked_text(display_name, "Display name", 100)
         password_hash = self.passwords.hash(password)
         with self.store.transaction() as db:
@@ -279,6 +284,7 @@ class AuthService:
             expiry = self.now() + self.config.challenge_seconds
             generation = user["generation"] if user else 1
             payload = {"protocol": "attendance-auth-v1", "action": action, "nonce": raw,
+                       "canonical_login_name": user["login_name"] if user else name,
                        "origin": self.config.origin, "browser_id": context["id"],
                        "account_id": user["id"] if user else digest("unavailable-account|" + name)[:32],
                        "credential_generation": generation, "public_key_fingerprint": fingerprint,
@@ -289,7 +295,8 @@ class AuthService:
             db.execute("INSERT INTO challenges VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)",
                        (digest(raw), user["id"] if user else None, name, action, context["id"], generation,
                         lesson_id, json.dumps(jwk) if jwk else None, fingerprint, encoded, expiry))
-        return {"challenge_id": raw, "payload_b64": b64encode(encoded), "expires_at": expiry, "action": action}
+        return {"challenge_id": raw, "payload_b64": b64encode(encoded), "expires_at": expiry, "action": action,
+                "canonical_login_name": user["login_name"] if user else name}
 
     def _consume(self, context, data, action):
         name = normalize_login_name(data["login_name"])
@@ -404,8 +411,10 @@ class AuthService:
             self._audit(db, user["id"], "logout", user["id"], "Account logged out; enrollment and lesson locks retained")
         return {"logged_out": True}
 
-    def create_user(self, actor, *, login_name, display_name, role, password, reason):
-        name, label = normalize_login_name(login_name), checked_text(display_name, "Display name", 100)
+    def create_user(self, actor, *, display_name, role, password, reason, email=None, login_name=None):
+        if email is not None and login_name is not None and email_address(email) != email_address(login_name):
+            raise AppError(422, "invalid_email", "Use one email address for the account")
+        name, label = email_address(email if email is not None else login_name), checked_text(display_name, "Display name", 100)
         checked_text(reason, "Reason")
         if role not in {"student", "lecturer", "admin"}:
             raise AppError(422, "invalid_role", "Choose student, lecturer or admin")
@@ -421,7 +430,43 @@ class AuthService:
                 self._audit(db, admin["id"], "create_user", user_id, reason)
                 return {"user": self.user_view(self._user(db, user_id)), "invitation": invitation}
         except sqlite3.IntegrityError as exc:
-            raise AppError(409, "account_conflict", "That login name already exists") from exc
+            raise AppError(409, "account_conflict", "That email address already belongs to an account") from exc
+
+    def set_email(self, actor, user_id, address, reason):
+        address = email_address(address)
+        checked_text(reason, "Reason")
+        try:
+            with self.store.transaction() as db:
+                admin = self._authorized(db, actor, {"admin"})
+                user = self._user(db, user_id)
+                if user["login_name"] != address:
+                    self._revoke(db, user_id)
+                    db.execute("UPDATE users SET login_name=?,generation=generation+1,updated_at=? WHERE id=?", (address, self.now(), user_id))
+                    self._audit(db, admin["id"], "account_email_changed", user_id, reason)
+                current = self._user(db, user_id)
+                invitation = self._invitation(db, user_id) if current["active"] and not current["key_fingerprint"] else None
+                return {"user": self.user_view(current), "invitation": invitation,
+                        "sign_in_required": user_id == admin["id"] and user["login_name"] != address}
+        except sqlite3.IntegrityError as exc:
+            raise AppError(409, "account_conflict", "That email address already belongs to an account") from exc
+
+    def change_own_password(self, actor, current_password, new_password, *, hash_deadline=None):
+        with self.store.connection() as db:
+            user = dict(self._authorized(db, actor))
+        failure_key = "password-change:" + actor.user["id"]
+        self.rates.check(failure_key, 5, self.now(), record=False)
+        if not self.passwords.verify(user["password_hash"], current_password, deadline=hash_deadline):
+            self.rates.failed(failure_key, self.now())
+            raise AppError(401, "invalid_current_password", "The current password was not accepted")
+        password_hash = self.passwords.hash(new_password)
+        with self.store.transaction() as db:
+            current = self._authorized(db, actor)
+            if current["password_hash"] != user["password_hash"]:
+                raise AppError(409, "account_context_changed", "The account changed; sign in again")
+            self._revoke(db, current["id"])
+            db.execute("UPDATE users SET password_hash=?,generation=generation+1,updated_at=? WHERE id=?", (password_hash, self.now(), current["id"]))
+            self._audit(db, current["id"], "password_changed", current["id"], "Current password confirmed; registered browser retained")
+        return {"password_changed": True, "sign_in_required": True}
 
     def list_users(self, actor):
         with self.store.connection() as db:
@@ -440,6 +485,7 @@ class AuthService:
         db.execute("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (self.now(), user_id))
         db.execute("DELETE FROM challenges WHERE user_id=?", (user_id,))
         db.execute("DELETE FROM invitations WHERE user_id=?", (user_id,))
+        db.execute("UPDATE password_reset_tokens SET consumed_at=? WHERE user_id=? AND consumed_at IS NULL", (self.now(), user_id))
 
     def _reset_device(self, db, user_id, actor_id, reason):
         user = self._user(db, user_id)

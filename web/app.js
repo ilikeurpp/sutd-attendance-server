@@ -37,7 +37,7 @@
       const req = indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = () => req.result.createObjectStore(STORE);
       req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(new Error("Cannot access this browser's registration storage."));
+      req.onerror = () => reject(new Error("Could not open your saved sign-in details. Please try again."));
       req.onblocked = () => reject(new Error("Close other attendance tabs and try again."));
     });
   }
@@ -65,13 +65,13 @@
           }
           resolve(keys);
         };
-        tx.onerror = tx.onabort = () => reject(new Error("Your browser could not save its registration. Contact your administrator."));
+        tx.onerror = tx.onabort = () => reject(new Error("Could not save your sign-in details. Please try again."));
       });
     } finally { db.close(); }
   }
   async function sign(challenge, key) {
     const result = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key.privateKey, unbase64(challenge.payload_b64));
-    if (result.byteLength !== 64) throw new Error("This browser returned an unsupported registration signature.");
+    if (result.byteLength !== 64) throw new Error("This browser could not complete secure sign-in.");
     return base64(result);
   }
   async function candidateCredentials(value) {
@@ -94,7 +94,7 @@
           };
         }
         tx.oncomplete = () => resolve(value === undefined ? new Map(entries.map(key => [key.loginName, key])) : winner);
-        tx.onerror = tx.onabort = () => reject(new Error("Your browser could not retain its registration key. Registration was not started; check browser storage before trying again."));
+        tx.onerror = tx.onabort = () => reject(new Error("Access setup could not be saved. Please try again."));
       });
     } finally { db.close(); }
   }
@@ -112,7 +112,7 @@
   }
   function notifyTabs(type) { accountChannel?.postMessage({ type }); }
   async function refreshContext(invalidate = false) {
-    if (invalidate) clearSession("Your sign-in changed in another tab. Checking the current account…");
+    if (invalidate) clearSession("Checking your current sign-in…");
     if (refreshPromise) return invalidate ? refreshPromise.then(() => refreshContext()) : refreshPromise;
     refreshPromise = (async () => {
       try { await reloadCredentials(); await bootstrap(); }
@@ -137,6 +137,8 @@
     $("role-navigation").replaceChildren();
     $("auth-view").hidden = false;
     $("renew-dialog").close();
+    $("password-reset-dialog")?.close();
+    window.AttendanceDraftTabs?.cancel();
     document.querySelectorAll("dialog.operation-dialog").forEach(el => { el.close(); el.remove(); });
     $("login-password").value = "";
     $("renew-password").value = "";
@@ -178,7 +180,7 @@
           clearSession("The signed-in account changed. Refreshing your current account…");
           queueMicrotask(() => refreshContext());
         }
-        if (response.status === 401 && state.user && data.error?.code === "authentication_required") clearSession("Your session ended. Sign in again using this registered browser.");
+        if (response.status === 401 && state.user && data.error?.code === "authentication_required") clearSession("Your sign-in expired. Please sign in again.");
         const error = new Error(data.error?.message || "This action could not be completed.");
         error.code = data.error?.code;
         error.status = response.status;
@@ -192,6 +194,7 @@
     } finally { clearTimeout(timer); options.signal?.removeEventListener("abort", abort); pending.delete(controller); }
   }
   function tabs(tab) {
+    const motion = window.AttendanceDraftTabs?.before();
     const login = tab === "login";
     $("login-panel").hidden = !login;
     $("enroll-panel").hidden = login;
@@ -200,6 +203,7 @@
     $("login-tab").setAttribute("aria-selected", String(login));
     $("enroll-tab").setAttribute("aria-selected", String(!login));
     message("auth-message", "");
+    window.AttendanceDraftTabs?.after(motion, login ? $("login-panel") : $("enroll-panel"));
   }
   function keyState() {
     const supported = window.isSecureContext && Boolean(crypto?.subtle) && Boolean(window.indexedDB);
@@ -207,7 +211,7 @@
     const credential = state.keys.get(loginName) || state.candidates.get(loginName);
     const el = $("key-state");
     el.classList.toggle("ok", Boolean(credential));
-    el.textContent = !supported ? "Open the trusted HTTPS portal to use browser registration." : credential ? `A registration is saved for ${credential.loginName}.` : state.keys.size ? "Enter an account ID registered in this browser. Another account needs its own administrator-approved registration." : "This browser has no saved registration. Use your administrator's invitation first.";
+    el.textContent = ""; el.hidden = true;
     $("login-button").disabled = !supported || !state.csrf;
     $("enroll-button").disabled = !supported || !state.csrf;
     updateSwitchClock();
@@ -220,7 +224,7 @@
     const countdown = `${String(Math.floor(remaining / 60)).padStart(2, "0")}:${String(remaining % 60).padStart(2, "0")}`;
     $("switch-countdown").textContent = remaining ? countdown : "Available";
     $("switch-state").hidden = !remaining;
-    $("switch-state").textContent = remaining ? `This browser can sign in only to ${state.switchLock.login_name} for another ${countdown}. Signing out or reloading keeps this account-switch timer.` : "";
+    $("switch-state").textContent = remaining ? `You can switch accounts in ${countdown}. Current account: ${state.switchLock.login_name}.` : "";
   }
   function setSession(data, authenticated = false) {
     if (authenticated) state.revision += 1;
@@ -242,7 +246,7 @@
     $("workspace").hidden = false;
     $("role-label").textContent = data.user.role.toUpperCase();
     $("welcome-title").textContent = `Hello, ${data.user.display_name}`;
-    $("workspace-subtitle").textContent = data.user.role === "admin" ? "Manage accounts, registered browsers and class access." : data.user.role === "lecturer" ? "Manage your class sessions and view enrolled students." : "View the current sessions for your classes.";
+    $("workspace-subtitle").textContent = data.user.role === "admin" ? "Accounts and classes." : data.user.role === "lecturer" ? "Classes, attendance and student lists." : "Your classes and attendance.";
     $("login-password").value = "";
     if (changed) message("global-message", "");
     updateClock();
@@ -253,7 +257,7 @@
     try {
       const data = await request("/api/auth/bootstrap");
       if (revision !== state.revision) return;
-      if (data.origin !== location.origin || data.key_namespace !== DB_NAME) throw new Error("The portal address does not match the configured server. Contact your administrator.");
+      if (data.origin !== location.origin || data.key_namespace !== DB_NAME) throw new Error("Open the original portal link to sign in.");
       state.boot = data;
       state.csrf = data.csrf_token;
       state.clockOffset = data.server_time - Date.now() / 1000;
@@ -262,7 +266,7 @@
       $("connection-text").textContent = "Connected";
       keyState();
       if (data.user) setSession(data);
-      else if (state.user) clearSession("Your sign-in ended in another tab. Sign in again using this registered browser.");
+      else if (state.user) clearSession("You signed out in another tab. Please sign in again.");
       const cleanupRevision = state.revision, cleanupAccount = state.user?.id, cleanupExpiry = state.expires;
       window.AttendanceRoundsV2?.cleanupSession(cleanupAccount, cleanupExpiry, data.server_time,
         () => state.revision === cleanupRevision && state.user?.id === cleanupAccount && state.expires === cleanupExpiry).catch(() => {});
@@ -274,19 +278,36 @@
       keyState();
     }
   }
+  async function credentialFor(binding) {
+    const canonical = binding.canonical_login_name;
+    const choices = [state.keys.get(canonical), state.candidates.get(canonical), ...state.keys.values(), ...state.candidates.values()].filter(Boolean);
+    for (const key of new Set(choices)) if (await keyFingerprint(key) === binding.public_key_fingerprint) return key;
+    return null;
+  }
+  async function retainCanonicalAlias(key, canonical) {
+    if (!key || typeof canonical !== "string" || !canonical) return;
+    const alias = { ...key, loginName: canonical };
+    // Keep every legacy/pending entry. Alias persistence is optional because
+    // fingerprint lookup still finds the original durable non-extractable key.
+    try { await storedCredentials(alias); notifyTabs("credential"); } catch {}
+    state.keys.set(canonical, alias);
+  }
   async function authenticate(loginName, password, action = "login") {
     loginName = loginName.trim().toLowerCase();
-    if (switchRemaining() && state.switchLock.login_name !== loginName) throw new Error("Wait for the account-switch timer to finish before signing in to another account.");
-    const choices = [state.keys.get(loginName), state.candidates.get(loginName)].filter(Boolean);
-    if (!choices.length) throw new Error("This account is not registered in this browser. Use its administrator-approved invitation first.");
+    const revision = state.revision;
+    if (!state.keys.size && !state.candidates.size) throw new Error("Access setup is required. Choose Set up access.");
     const challenge = await request("/api/auth/challenge", "POST", { action, login_name: loginName });
     const binding = JSON.parse(new TextDecoder().decode(unbase64(challenge.payload_b64)));
-    let key = null;
-    for (const candidate of choices) if (await keyFingerprint(candidate) === binding.public_key_fingerprint) { key = candidate; break; }
-    if (!key) throw new Error("This browser's saved registration does not match this account. Contact your administrator for a supervised reset.");
-    return request(action === "reauthenticate" ? "/api/auth/reauthenticate" : "/api/auth/login", "POST", {
-      login_name: loginName, password, challenge_id: challenge.challenge_id, signature: await sign(challenge, key),
+    const key = await credentialFor(binding);
+    if (!key) throw new Error("This account needs an access reset before signing in.");
+    const signature = await sign(challenge, key);
+    if (revision !== state.revision) throw new Error("Your sign-in changed. Please try again.");
+    const result = await request(action === "reauthenticate" ? "/api/auth/reauthenticate" : "/api/auth/login", "POST", {
+      login_name: loginName, password, challenge_id: challenge.challenge_id, signature,
     });
+    await retainCanonicalAlias(key, result.user.login_name);
+    if (revision !== state.revision) throw new Error("Your sign-in changed. Please try again.");
+    return result;
   }
   async function busy(form, action, errorID = "global-message") {
     const buttons = [...form.querySelectorAll("button")];
@@ -296,20 +317,18 @@
     finally { buttons.forEach(button => { button.disabled = false; }); }
   }
   async function signCapture(challenge) {
-    if (!state.user) throw new Error("Sign in using your registered browser before sending a recording.");
-    const name = state.user.login_name;
+    if (!state.user) throw new Error("Sign in before sending a recording.");
     const binding = JSON.parse(new TextDecoder().decode(unbase64(challenge.payload_b64)));
-    for (const key of [state.keys.get(name),state.candidates.get(name)].filter(Boolean)) {
-      if (await keyFingerprint(key) === binding.public_key_fingerprint) return sign(challenge,key);
-    }
-    throw new Error("This browser's registration no longer matches. Contact your administrator.");
+    const key = await credentialFor(binding);
+    if (key) return sign(challenge, key);
+    throw new Error("Your account needs an access reset.");
   }
   function updateClock() {
     updateSwitchClock();
     if (!state.user) return;
     const remaining = Math.max(0, Math.ceil(state.expires - (Date.now() / 1000 + state.clockOffset)));
     $("session-countdown").textContent = `${String(Math.floor(remaining / 60)).padStart(2, "0")}:${String(remaining % 60).padStart(2, "0")}`;
-    if (!remaining) { clearSession("Your 30-minute sign-in session ended. Sign in again using this registered browser."); bootstrap(); }
+    if (!remaining) { clearSession("Your sign-in expired. Please sign in again."); bootstrap(); }
   }
   function heading(title, copy, refresh) {
     const wrapper = node("div", null, "section-heading");
@@ -331,8 +350,9 @@
     const group = node("div"); const id = `field-${name}-${Math.random().toString(36).slice(2, 9)}`; const labelEl = node("label", label); labelEl.htmlFor = id;
     const input = node(type === "select" ? "select" : type === "textarea" ? "textarea" : "input");
     if (type !== "select" && type !== "textarea") input.type = type;
-    input.name = name; input.id = id; input.required = true; input.maxLength = type === "password" ? 128 : name === "reason" ? 240 : name === "login_name" ? 64 : 100;
+    input.name = name; input.id = id; input.required = true; input.maxLength = type === "password" ? 128 : name === "reason" ? 240 : name === "email" || name === "login_name" ? 254 : 100;
     if (type === "password") { input.autocomplete = "new-password"; input.minLength = 12; }
+    if (type === "email") { input.inputMode = "email"; input.autocomplete = "email"; input.autocapitalize = "none"; input.spellcheck = false; input.placeholder = "you@example.com"; }
     if (choices) choices.forEach(value => { const option = node("option", value.label); option.value = value.value; input.append(option); });
     if (initial) input.value = initial;
     group.append(labelEl, input); form.append(group); return input;
@@ -354,8 +374,8 @@
   function invitation(data) {
     if (!data?.invitation) return;
     const box = node("div", null, "token-box"); const token = data.invitation;
-    box.append(node("strong", `Enrollment invitation for ${token.login_name}`), node("p", "Give this invitation to the account holder while supervising registration on their chosen browser. It expires after ten minutes and can be used once."), node("code", token.token));
-    box.append(button("Copy invitation", async () => { try { await navigator.clipboard.writeText(token.token); message("global-message", "Invitation copied. Share it privately with the account holder.", "success"); } catch { message("global-message", "Select the invitation above and copy it."); } }));
+    box.append(node("strong", `Access invitation for ${token.login_name}`), node("p", "Share this invitation with the account holder during access setup. It is valid for ten minutes and can be used once."), node("code", token.token));
+    box.append(button("Copy invitation", async () => { try { await navigator.clipboard.writeText(token.token); message("global-message", "Invitation copied.", "success"); } catch { message("global-message", "Select the invitation above and copy it."); } }));
     $("workspace-content").prepend(box);
   }
   const reason = { name: "reason", label: "Reason for this change", type: "textarea" };
@@ -369,14 +389,23 @@
     state.dispose?.("view-change"); state.dispose = null;
     state.nav = id; message("global-message", ""); const version = ++viewVersion;
     $("role-navigation").querySelectorAll("button").forEach(el => el.classList.toggle("active", el.dataset.view === id));
-    $("workspace-content").replaceChildren(node("p", "Loading…", "muted"));
-    try { await render(version); } catch (error) { if (version === viewVersion && state.user) { $("workspace-content").replaceChildren(); message("global-message", error.message, "error"); } }
+    const host = $("workspace-content");
+    const movement = window.AttendanceDraftViews?.begin(host, version, () => current(version));
+    if (!movement) host.replaceChildren();
+    try {
+      if (movement && !await movement.ready) return;
+      if (!current(version)) return;
+      await render(version);
+      if (current(version)) await movement?.finish();
+    } catch (error) {
+      if (current(version)) { host.replaceChildren(); message("global-message", error.message, "error"); }
+    } finally { movement?.cancel(); }
   }
   const current = version => version === viewVersion && Boolean(state.user);
   function roundContext(version) {
     const accountId = state.user.id, epoch = state.epoch, sessionExpiry = state.expires;
     const valid = () => current(version) && state.user?.id === accountId && state.epoch === epoch && state.expires === sessionExpiry && state.expires > Date.now()/1000 + state.clockOffset;
-    const assertCurrent = () => { if (!valid()) throw new Error("This attendance view ended. Open the current class before continuing."); };
+    const assertCurrent = () => { if (!valid()) throw new Error("Open the class again to continue."); };
     return { host: $("workspace-content"), current: valid,
       request: (...args) => { assertCurrent(); return request(...args); },
       sign: async challenge => { assertCurrent(); const signature = await signCapture(challenge); assertCurrent(); return signature; },
@@ -406,22 +435,26 @@
   }
   async function people(version) {
     const data = await request("/api/admin/users"); if (!current(version)) return;
-    const content = $("workspace-content"); content.replaceChildren(heading("People", "Accounts, browser registration and access recovery.", () => openView("people", people)));
+    const content = $("workspace-content"); content.replaceChildren(heading("People", "Accounts and access.", () => openView("people", people)));
     const rows = data.users.map(user => {
       const name = node("div"); name.append(node("strong", user.display_name), node("span", user.login_name, "subtle"));
       const actions = node("div");
-      if (!user.credential_enrolled && user.active) actions.append(button("Invitation", () => operation("Issue enrollment invitation", [reason], body => request(`/api/admin/users/${user.id}/invitation`, "POST", body), invitation)));
-      actions.append(button("Reset browser", () => operation(`Reset browser: ${user.login_name}`, [reason], body => request(`/api/admin/users/${user.id}/device-reset`, "POST", body), async result => {
+      if (!user.credential_enrolled && user.active) actions.append(button("Invitation", () => operation("Create access invitation", [reason], body => request(`/api/admin/users/${user.id}/invitation`, "POST", body), invitation)));
+      actions.append(button("Reset access", () => operation(`Reset access: ${user.login_name}`, [reason], body => request(`/api/admin/users/${user.id}/device-reset`, "POST", body), async result => {
         await openView("people", people);
         if (result.invitation) invitation(result);
-        else message("global-message", "Browser registration cleared. This account remains inactive. Reactivate it when appropriate, then issue an enrollment invitation.", "success");
+        else message("global-message", "Access reset. Reactivate this account before creating a new invitation.", "success");
       })), button("Password", () => operation(`Reset password: ${user.login_name}`, [{ name: "password", label: "New password", type: "password" }, reason], body => request(`/api/admin/users/${user.id}/password-reset`, "POST", body), async result => { await openView("people", people); invitation(result); })));
+      actions.append(button("Email", () => operation(`Change email: ${user.login_name}`, [{ name: "email", label: "Email", type: "email", initial: user.email || "" }, reason], body => request(`/api/admin/users/${user.id}/email`, "PUT", body), async result => {
+        if (result.sign_in_required) { clearSession(); notifyTabs("authentication"); await bootstrap(); message("auth-message", "Email changed. Sign in with your new email.", "success"); }
+        else { await openView("people", people); message("global-message", "Email updated. The account holder must sign in again.", "success"); }
+      })));
       actions.append(button(user.active ? "Deactivate" : "Reactivate", () => operation(`${user.active ? "Deactivate" : "Reactivate"}: ${user.login_name}`, [reason], body => request(`/api/admin/users/${user.id}/active`, "POST", { ...body, active: !user.active }), () => openView("people", people)), user.active ? "secondary danger" : "secondary"));
-      return [name, user.role, user.credential_enrolled ? "Registered" : "Needs enrollment", user.active ? "Active" : "Inactive", actions];
+      return [name, user.role, user.credential_enrolled ? "Completed" : "Needs setup", user.active ? "Active" : "Inactive", actions];
     });
-    content.append(rows.length ? table(["Person", "Role", "Browser", "Account", "Actions"], rows) : empty("No accounts", "Create an account below."));
+    content.append(rows.length ? table(["Person", "Role", "Access", "Account", "Actions"], rows) : empty("No accounts", "Create an account below."));
     const panel = node("div", null, "panel"); panel.style.marginTop = "24px"; panel.append(node("h3", "Create an account")); const form = node("form", null, "form-grid");
-    field(form, "Account ID", "login_name"); field(form, "Display name", "display_name"); field(form, "Role", "role", "select", ["student", "lecturer", "admin"].map(value => ({ value, label: value[0].toUpperCase() + value.slice(1) }))); field(form, "Initial password", "password", "password"); field(form, reason.label, "reason", "textarea"); const submit = node("button", "Create account", "primary"); submit.type = "submit"; form.append(submit); panel.append(form); content.append(panel);
+    field(form, "Email", "email", "email"); field(form, "Display name", "display_name"); field(form, "Role", "role", "select", ["student", "lecturer", "admin"].map(value => ({ value, label: value[0].toUpperCase() + value.slice(1) }))); field(form, "Initial password", "password", "password"); field(form, reason.label, "reason", "textarea"); const submit = node("button", "Create account", "primary"); submit.type = "submit"; form.append(submit); panel.append(form); content.append(panel);
     form.addEventListener("submit", event => { event.preventDefault(); busy(form, async () => { const result = await request("/api/admin/users", "POST", formData(form)); form.reset(); await openView("people", people); invitation(result); }); });
   }
   async function classes(version) {
@@ -457,31 +490,103 @@
     lessons.lessons.forEach(lesson => { const card = node("div", null, "class-card"); card.append(node("span", lesson.state, `status ${lesson.state}`), node("h3", lesson.title), node("p", lesson.class_name)); card.append(button(lesson.state === "open" ? "Attendance sound" : "Review attendance", () => openView("sessions", value => attendanceView(value,"teacher",lesson)))); if (lesson.state === "open") { card.append(button("Close session", () => operation(`Close ${lesson.title}`, [reason], body => request(`/api/lecturer/lessons/${lesson.id}/close`, "POST", body), () => openView("sessions", teacherSessions)))); } cards.append(card); });
     content.append(lessons.lessons.length ? cards : empty("No sessions yet", "Open a session below after your class roster is ready."));
     const panel = node("div", null, "panel"); panel.style.marginTop = "24px"; panel.append(node("h3", "Open a class session"));
-    if (!classesData.classes.length) panel.append(node("p", "Ask your administrator to assign a class to your account.", "muted"));
+    if (!classesData.classes.length) panel.append(node("p", "No classes are assigned to this account yet.", "muted"));
     else { const form = node("form", null, "form-grid"); field(form, "Class", "class_id", "select", classesData.classes.map(item => ({ value: item.id, label: item.name }))); field(form, "Session title", "title"); const submit = node("button", "Open session", "primary"); submit.type = "submit"; form.append(submit); panel.append(form); form.addEventListener("submit", event => { event.preventDefault(); busy(form, async () => { await request("/api/lecturer/lessons", "POST", formData(form)); await openView("sessions", teacherSessions); }); }); }
     panel.append(node("p", "Open Attendance sound to prepare a round and check which students are listening before playback.", "small-note")); content.append(panel);
   }
   async function teacherRoster(version) {
     const data = await request("/api/lecturer/classes"); if (!current(version)) return;
     const content = $("workspace-content"); content.replaceChildren(heading("Class roster", "Students enrolled in your assigned classes."));
-    if (!data.classes.length) { content.append(empty("No assigned classes", "Ask your administrator to assign a class.")); return; }
+    if (!data.classes.length) { content.append(empty("No assigned classes", "No classes are assigned yet.")); return; }
     const select = node("select"); select.setAttribute("aria-label", "Select class roster"); data.classes.forEach(item => { const option = node("option", item.name); option.value = item.id; select.append(option); }); const holder = node("div"); holder.style.marginTop = "20px"; content.append(select, holder);
     let rosterVersion = 0;
-    const load = async () => { const token = ++rosterVersion; try { const roster = await request(`/api/lecturer/classes/${select.value}/roster`); if (!current(version) || token !== rosterVersion) return; holder.replaceChildren(roster.students.length ? table(["Account ID", "Student", "Browser", "Account"], roster.students.map(user => [user.login_name, user.display_name, user.credential_enrolled ? "Registered" : "Needs enrollment", user.active ? "Active" : "Inactive"])) : empty("No students enrolled", "Your administrator can update this roster.")); } catch (error) { message("global-message", error.message, "error"); } };
+    const load = async () => { const token = ++rosterVersion; try { const roster = await request(`/api/lecturer/classes/${select.value}/roster`); if (!current(version) || token !== rosterVersion) return; holder.replaceChildren(roster.students.length ? table(["Account ID", "Student", "Access", "Account"], roster.students.map(user => [user.login_name, user.display_name, user.credential_enrolled ? "Completed" : "Needs setup", user.active ? "Active" : "Inactive"])) : empty("No students enrolled", "Students will appear here once added to the class.")); } catch (error) { message("global-message", error.message, "error"); } };
     select.addEventListener("change", load); await load();
   }
   async function studentSessions(version) {
     const data = await request("/api/me/lessons?history=true"); if (!current(version)) return;
     const content = $("workspace-content"); content.replaceChildren(heading("My classes", "Open sessions and your attendance in previous sessions.", () => openView("sessions", studentSessions)));
-    if (!data.lessons.length) { content.append(empty("No class sessions yet", "When your lecturer opens a session, it will appear here. Contact your administrator if your class enrollment needs updating.")); return; }
+    if (!data.lessons.length) { content.append(empty("No class sessions yet", "Your classes will appear here when a session opens.")); return; }
     const cards = node("div", null, "cards");
     data.lessons.forEach(lesson => { const card = node("div", null, "class-card"); const join = button(lesson.state === "open" ? "Open session" : "View attendance", async () => { join.disabled = true; try { if (lesson.state === "open") await request(`/api/lessons/${lesson.id}/enter`, "POST", {}); await openView("sessions", value => attendanceView(value,"student",lesson)); } catch (error) { message("global-message", error.message, "error"); } finally { join.disabled = false; } }); card.append(node("span", lesson.state === "open" ? "Open session" : "Closed session", "status"), node("h3", lesson.class_name), node("p", lesson.title), join); cards.append(card); }); content.append(cards);
   }
   async function profile(version) {
     const data = await request("/api/me"); if (!current(version)) return;
-    const content = $("workspace-content"); content.replaceChildren(heading("Your account", "Keep using the browser registered to this account.")); const panel = node("div", null, "panel"); const grid = node("div", null, "info-grid");
-    [["Account ID", data.user.login_name], ["Role", data.user.role], ["Browser registration", data.user.credential_enrolled ? "Registered" : "Not registered"]].forEach(([name, value]) => { const item = node("div", null, "info-item"); item.append(node("span", name), node("strong", value)); grid.append(item); }); panel.append(grid, node("p", "If you replace your phone or lose the browser's saved registration, contact your administrator for a supervised reset.", "small-note")); content.append(panel);
+    const content = $("workspace-content"); content.replaceChildren(heading("Your account", "Account details."));
+    const panel = node("div", null, "panel"), grid = node("div", null, "info-grid");
+    [[data.user.email ? "Email" : "Account ID", data.user.email || data.user.login_name], ["Role", data.user.role], ["Access setup", data.user.credential_enrolled ? "Completed" : "Not set up"]].forEach(([name, value]) => {
+      const item = node("div", null, "info-item"); item.append(node("span", name), node("strong", value)); grid.append(item);
+    });
+    panel.append(grid); content.append(panel);
+    const passwordPanel = node("div", null, "panel account-password-panel"); passwordPanel.append(node("h3", "Change password"));
+    const form = node("form", null, "form-grid");
+    const oldPassword = field(form, "Current password", "current_password", "password");
+    oldPassword.autocomplete = "current-password"; oldPassword.removeAttribute("minlength");
+    const newPassword = field(form, "New password", "new_password", "password");
+    const confirmation = field(form, "Confirm new password", "confirm_password", "password");
+    const submit = node("button", "Change password", "primary"); submit.type = "submit"; form.append(submit); passwordPanel.append(form);
+    const enabled = state.boot?.password_change_enabled === true;
+    for (const input of form.querySelectorAll("input,button")) input.disabled = !enabled;
+    if (!enabled) passwordPanel.append(node("p", "Password changes are unavailable right now.", "muted"));
+    content.append(passwordPanel);
+    form.addEventListener("submit", event => {
+      event.preventDefault(); busy(form, async () => {
+        if (!current(version) || !enabled) return;
+        if (newPassword.value !== confirmation.value) { confirmation.focus(); throw new Error("The new passwords do not match."); }
+        if (await window.AttendanceRoundsV2?.hasPendingWork(state.user.id)) throw new Error("Send or cancel your saved recording before changing your password.");
+        if (!current(version)) return;
+        await request("/api/me/password", "POST", { current_password: oldPassword.value, new_password: newPassword.value });
+        form.reset(); clearSession(); notifyTabs("authentication"); await bootstrap();
+        message("auth-message", "Password changed. Sign in with your new password.", "success");
+      });
+    });
   }
+
+  let passwordResetRequest = null, passwordResetRevision = 0;
+  function resetPasswordDialog() {
+    passwordResetRevision += 1; passwordResetRequest = null;
+    $("password-reset-form").reset(); $("reset-email").readOnly = false;
+    $("reset-password-fields").disabled = true; $("reset-password-fields").hidden = true;
+    $("reset-send").hidden = false; $("reset-complete").hidden = true; $("reset-again").hidden = true;
+    $("password-reset-form").querySelectorAll("button").forEach(control => { control.disabled = false; });
+    message("password-reset-message", "");
+  }
+  $("forgot-password-button").addEventListener("click", () => {
+    resetPasswordDialog();
+    const enabled = state.boot?.password_reset_email_enabled === true;
+    $("reset-email").disabled = !enabled; $("reset-send").disabled = !enabled;
+    if (!enabled) message("password-reset-message", "Email password reset is unavailable right now.");
+    $("password-reset-dialog").showModal();
+  });
+  $("password-reset-cancel").addEventListener("click", () => $("password-reset-dialog").close());
+  $("password-reset-dialog").addEventListener("close", resetPasswordDialog);
+  $("reset-again").addEventListener("click", () => { resetPasswordDialog(); $("reset-email").focus(); });
+  $("password-reset-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const form = event.currentTarget, revision = passwordResetRevision;
+    const active = () => revision === passwordResetRevision && $("password-reset-dialog").open;
+    const controls = [...form.querySelectorAll("button")].filter(control => control.id !== "password-reset-cancel"); controls.forEach(control => { control.disabled = true; });
+    try {
+      if (state.boot?.password_reset_email_enabled !== true) throw new Error("Email password reset is unavailable right now.");
+      if (!passwordResetRequest) {
+        const data = await request("/api/auth/password-reset/request", "POST", { email: $("reset-email").value.trim().toLowerCase() });
+        if (!active()) return;
+        passwordResetRequest = data.request_id;
+        $("reset-email").readOnly = true; $("reset-send").hidden = true;
+        $("reset-password-fields").disabled = false; $("reset-password-fields").hidden = false;
+        $("reset-complete").hidden = false; $("reset-again").hidden = false;
+        message("password-reset-message", "If the address belongs to an active account, a reset code will be emailed. Codes are valid for ten minutes.");
+        $("reset-code").focus();
+      } else {
+        if ($("reset-new-password").value !== $("reset-confirm-password").value) { $("reset-confirm-password").focus(); throw new Error("The new passwords do not match."); }
+        await request("/api/auth/password-reset/complete", "POST", { request_id: passwordResetRequest, code: $("reset-code").value.trim(), new_password: $("reset-new-password").value });
+        if (!active()) return;
+        $("password-reset-dialog").close(); clearSession(); notifyTabs("authentication"); await bootstrap();
+        message("auth-message", "Password reset. Sign in with your new password.", "success");
+      }
+    } catch (error) { if (active()) message("password-reset-message", error.message, "error"); }
+    finally { if (active()) { controls.forEach(control => { control.disabled = false; }); $("reset-send").disabled = state.boot?.password_reset_email_enabled !== true; } }
+  });
 
   $("login-tab").addEventListener("click", () => tabs("login"));
   $("enroll-tab").addEventListener("click", () => tabs("enroll"));
@@ -489,7 +594,6 @@
   $("enroll-form").addEventListener("submit", event => {
     event.preventDefault(); message("auth-message", ""); busy(event.currentTarget, async () => {
       const loginName = $("enroll-name").value.trim().toLowerCase(); const invitationToken = $("enroll-token").value.trim();
-      if (switchRemaining() && state.switchLock.login_name !== loginName) throw new Error("Wait for the account-switch timer to finish before registering another account.");
       let key = state.candidates.get(loginName);
       if (!key) {
         const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
@@ -499,23 +603,23 @@
         await candidateCredentials(key);
         state.candidates = await candidateCredentials();
         key = state.candidates.get(loginName);
-        if (!key?.privateKey || key.privateKey.extractable) throw new Error("This browser could not retain a private registration key. Registration was not started.");
+        if (!key?.privateKey || key.privateKey.extractable) throw new Error("Access setup could not be saved. Please try again.");
         notifyTabs("credential");
       }
       const exported = await crypto.subtle.exportKey("jwk", key.publicKey); const jwk = { kty: exported.kty, crv: exported.crv, x: exported.x, y: exported.y };
       const challenge = await request("/api/auth/challenge", "POST", { action: "enrollment", login_name: loginName, invitation_token: invitationToken, public_jwk: jwk });
       const enrollment = await request("/api/enrollment/complete", "POST", { login_name: loginName, password: $("enroll-password").value, invitation_token: invitationToken, public_jwk: jwk, challenge_id: challenge.challenge_id, signature: await sign(challenge, key) });
-      key.loginName = enrollment.user.login_name;
-      await storedCredentials(key); state.keys.set(key.loginName, key); notifyTabs("credential"); $("enroll-form").reset(); $("login-name").value = key.loginName; keyState(); tabs("login"); message("auth-message", "This browser is registered for this account. Sign in with its password.", "success");
+      await retainCanonicalAlias(key, enrollment.user.login_name);
+      $("enroll-form").reset(); $("login-name").value = enrollment.user.login_name; keyState(); tabs("login"); message("auth-message", "Access setup completed. Sign in to continue.", "success");
     }, "auth-message");
   });
   $("logout-button").addEventListener("click", async () => { state.dispose?.("session-ended"); state.dispose = null; window.AttendanceRoundsV2?.clearAccount(state.user?.id,state.expires).catch(() => {}); try { await request("/api/auth/logout", "POST", {}); clearSession(); notifyTabs("authentication"); await bootstrap(); } catch (error) { message("global-message", error.message, "error"); } });
   async function allowRenewal() {
-    if (await window.AttendanceRoundsV2?.hasPendingWork(state.user?.id)) throw new Error("Send or cancel your retained whole recording before renewing sign-in. It belongs to this current session.");
+    if (await window.AttendanceRoundsV2?.hasPendingWork(state.user?.id)) throw new Error("Send or cancel your saved recording before extending your sign-in.");
   }
   $("renew-button").addEventListener("click", async () => { try { await allowRenewal(); message("renew-message", ""); $("renew-password").value = ""; $("renew-dialog").showModal(); } catch (error) { message("global-message",error.message,"error"); } });
   $("renew-cancel").addEventListener("click", () => $("renew-dialog").close());
-  $("renew-form").addEventListener("submit", event => { event.preventDefault(); busy(event.currentTarget, async () => { if (!state.user) throw new Error("Sign in again to renew your session."); await allowRenewal(); const result = await authenticate(state.user.login_name, $("renew-password").value, "reauthenticate"); $("renew-dialog").close(); $("renew-password").value = ""; setSession(result, true); notifyTabs("authentication"); message("global-message", "Your sign-in has been renewed for 30 minutes. Its separate account-switch timer is shown above.", "success"); }, "renew-message"); });
+  $("renew-form").addEventListener("submit", event => { event.preventDefault(); busy(event.currentTarget, async () => { if (!state.user) throw new Error("Sign in again to renew your session."); await allowRenewal(); const result = await authenticate(state.user.login_name, $("renew-password").value, "reauthenticate"); $("renew-dialog").close(); $("renew-password").value = ""; setSession(result, true); notifyTabs("authentication"); message("global-message", "You are signed in for another 30 minutes.", "success"); }, "renew-message"); });
   $("login-name").addEventListener("input", keyState);
   accountChannel?.addEventListener("message", event => {
     if (event.data?.type === "authentication") refreshContext(true);
@@ -528,3 +632,278 @@
   setInterval(updateClock, 1000);
   (async () => { try { await reloadCredentials(); if (state.keys.size === 1) $("login-name").value = state.keys.keys().next().value; } catch (error) { message("auth-message", error.message, "error"); } keyState(); await bootstrap(); })();
 })();
+
+/* BEGIN GLASS DRAFT PRESENTATION HELPERS */
+(() => {
+  "use strict";
+
+  function installInlineValidation(doc) {
+    const feedback = new WeakMap(), batches = new Map();
+    let nextId = 0;
+    const isField = field => Boolean(field?.matches?.("input, select, textarea") && field.validity);
+    const visible = field => field.isConnected && field.willValidate && !field.closest("[hidden]") && (!field.closest("dialog") || field.closest("dialog").open);
+    function wording(field) {
+      const validity = field.validity;
+      if (validity.valueMissing) {
+        if (["login-name", "enroll-name", "reset-email"].includes(field.id)) return "Enter your email address.";
+        if (["login-password", "enroll-password", "renew-password"].includes(field.id)) return "Enter your password.";
+        if (field.id === "enroll-token") return "Enter the invitation code.";
+        if (field.tagName === "SELECT") return "Choose an option.";
+        if (field.name === "reason") return "Enter a reason.";
+        if (field.name === "password") return "Enter a password.";
+        const label = field.labels?.[0]?.textContent?.trim().replace(/[:*]+$/, "").toLowerCase();
+        return label ? `Enter ${label}.` : "Complete this field.";
+      }
+      if (validity.tooShort) return `Use at least ${field.minLength} characters.`;
+      if (validity.tooLong) return `Use ${field.maxLength} characters or fewer.`;
+      if (validity.typeMismatch && field.type === "email") return "Enter a valid email address.";
+      if (validity.typeMismatch && field.type === "url") return "Enter a valid web address.";
+      if (validity.rangeUnderflow) return `Enter a value of at least ${field.min}.`;
+      if (validity.rangeOverflow) return `Enter a value of at most ${field.max}.`;
+      if (validity.badInput || validity.stepMismatch) return "Enter a valid value.";
+      if (validity.patternMismatch) return "Use the requested format.";
+      return "Check this value.";
+    }
+    function clear(field) {
+      const record = feedback.get(field);
+      if (!record?.active) return;
+      record.message.hidden = true;
+      record.message.textContent = "";
+      const descriptions = (field.getAttribute("aria-describedby") || "").split(/\s+/).filter(id => id && id !== record.message.id);
+      if (descriptions.length) field.setAttribute("aria-describedby", descriptions.join(" "));
+      else field.removeAttribute("aria-describedby");
+      if (field.getAttribute("aria-invalid") === "true") {
+        if (record.previousInvalid === null) field.removeAttribute("aria-invalid");
+        else field.setAttribute("aria-invalid", record.previousInvalid);
+      }
+      record.active = false;
+    }
+    function show(field) {
+      let record = feedback.get(field);
+      if (!record) {
+        const message = doc.createElement("p");
+        do { message.id = `field-error-${++nextId}`; } while (doc.getElementById(message.id));
+        message.className = "field-error";
+        field.insertAdjacentElement("afterend", message);
+        record = { message, active: false, previousInvalid: null };
+        feedback.set(field, record);
+      }
+      if (!record.active) record.previousInvalid = field.getAttribute("aria-invalid");
+      record.active = true;
+      record.message.textContent = wording(field);
+      record.message.hidden = false;
+      field.setAttribute("aria-invalid", "true");
+      const descriptions = new Set((field.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean));
+      descriptions.add(record.message.id);
+      field.setAttribute("aria-describedby", [...descriptions].join(" "));
+    }
+    function clearWithin(root) {
+      for (const field of root.querySelectorAll?.("input, select, textarea") || []) clear(field);
+      for (const [form, batch] of batches) {
+        if (form === root || root.contains?.(form)) { clearTimeout(batch.timer); batches.delete(form); }
+      }
+    }
+    doc.addEventListener("invalid", event => {
+      const field = event.target;
+      if (!isField(field)) return;
+      event.preventDefault(); // Suppress only the native popup; native validity still blocks submission.
+      show(field);
+      const form = field.form || field;
+      let batch = batches.get(form);
+      if (!batch) {
+        batch = { fields: [], timer: null };
+        batches.set(form, batch);
+        batch.timer = setTimeout(() => {
+          batches.delete(form);
+          const first = batch.fields.find(candidate => visible(candidate) && !candidate.validity.valid);
+          if (first) first.focus();
+        }, 0);
+      }
+      if (!batch.fields.includes(field)) batch.fields.push(field);
+    }, true);
+    const edit = event => {
+      const field = event.target;
+      if (!isField(field) || !feedback.get(field)?.active) return;
+      if (field.validity.valid) clear(field); else show(field);
+    };
+    doc.addEventListener("input", edit, true);
+    doc.addEventListener("change", edit, true);
+    doc.addEventListener("reset", event => queueMicrotask(() => { if (!event.defaultPrevented) clearWithin(event.target); }), true);
+    doc.addEventListener("close", event => clearWithin(event.target), true);
+    doc.addEventListener("submit", event => clearWithin(event.target), true);
+  }
+
+  function installTouchFeedback(doc, win) {
+    if (!win.matchMedia || !win.requestAnimationFrame) return;
+    const coarse = win.matchMedia("(hover: none) and (pointer: coarse)"), reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
+    let active = null, frame = null;
+    const clamp = (value, limit) => Math.max(-limit, Math.min(limit, value));
+    function settle() {
+      if (frame !== null) { win.cancelAnimationFrame(frame); frame = null; }
+      if (!active) return;
+      const element = active.element;
+      for (const [name, value] of [["--touch-x", "0px"], ["--touch-y", "0px"], ["--touch-scale-x", "1"], ["--touch-scale-y", "1"], ["--touch-rotate", "0deg"], ["--touch-glow", "0"]]) element.style.setProperty(name, value);
+      element.classList.remove("touch-engaged");
+      active = null;
+    }
+    function paint() {
+      frame = null;
+      if (!active || !coarse.matches || reduced.matches || doc.visibilityState === "hidden" || !active.element.isConnected) { settle(); return; }
+      const { element, rect, x, y, startX, startY, button } = active;
+      const dx = x - startX, dy = y - startY, strength = button ? .65 : 1;
+      element.style.setProperty("--touch-x", `${clamp(dx * .075, 2.5) * strength}px`);
+      element.style.setProperty("--touch-y", `${clamp(dy * .075, 2.5) * strength}px`);
+      element.style.setProperty("--touch-scale-x", String(1 + Math.min(Math.abs(dx) / 5000, .008) * strength));
+      element.style.setProperty("--touch-scale-y", String(1 - Math.min(Math.abs(dy) / 5000, .006) * strength));
+      element.style.setProperty("--touch-rotate", `${clamp(dx / 160, .45) * strength}deg`);
+      element.style.setProperty("--touch-glow-x", `${Math.max(0, Math.min(100, (x - rect.left) / Math.max(1, rect.width) * 100))}%`);
+      element.style.setProperty("--touch-glow-y", `${Math.max(0, Math.min(100, (y - rect.top) / Math.max(1, rect.height) * 100))}%`);
+      element.style.setProperty("--touch-glow", button ? ".6" : ".45");
+    }
+    function schedule() { if (frame === null) frame = win.requestAnimationFrame(paint); }
+    doc.addEventListener("pointerdown", event => {
+      if (event.pointerType !== "touch" || !coarse.matches || reduced.matches) return;
+      settle();
+      if (event.isPrimary === false || doc.visibilityState === "hidden") return;
+      const target = event.target;
+      if (!target?.closest || target.closest("input, textarea, select, option, label, a, summary, details, [contenteditable]")) return;
+      const button = target.closest("button");
+      if (button?.matches(":disabled")) return;
+      const element = button || target.closest(".auth-card, .workspace-top, .workspace-nav, .panel, .class-card, .table-wrap, dialog");
+      if (!element || !element.isConnected) return;
+      const rect = element.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      element.classList.add("touch-feedback", "touch-engaged");
+      active = { element, button: Boolean(button), rect, id: event.pointerId, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY };
+      schedule();
+    }, { passive: true });
+    doc.addEventListener("pointermove", event => {
+      if (!active || event.pointerType !== "touch" || event.pointerId !== active.id) return;
+      if (Math.abs(event.clientY - active.startY) > 10 || (!active.button && active.element.matches(".table-wrap") && Math.abs(event.clientX - active.startX) > 10)) { settle(); return; }
+      active.x = event.clientX; active.y = event.clientY; schedule();
+    }, { passive: true });
+    for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) doc.addEventListener(name, event => { if (active && event.pointerId === active.id) settle(); }, { passive: true });
+    win.addEventListener("blur", settle);
+    win.addEventListener("pagehide", settle);
+    doc.addEventListener("visibilitychange", () => { if (doc.visibilityState === "hidden") settle(); });
+    const preference = () => { if (!coarse.matches || reduced.matches) settle(); };
+    for (const media of [coarse, reduced]) {
+      if (media.addEventListener) media.addEventListener("change", preference);
+      else media.addListener?.(preference);
+    }
+  }
+
+  function installViewTransitions(doc, win) {
+    const reduced = win.matchMedia?.("(prefers-reduced-motion: reduce)");
+    let active = null;
+    function begin(host, version, isCurrent) {
+      active?.cancel();
+      const prior = { inert: Boolean(host.inert), height: host.style.minHeight, busy: host.getAttribute("aria-busy") };
+      let resolveReady, resolveEnter;
+      const run = { host, version, closed: false, timer: null, phase: "leaving", isCurrent,
+        ready: new Promise(resolve => { resolveReady = resolve; }) };
+      function restore(success) {
+        if (run.closed) return;
+        run.closed = true;
+        if (run.timer !== null) { win.clearTimeout(run.timer); run.timer = null; }
+        host.classList.remove("view-leaving", "view-entering");
+        host.inert = prior.inert;
+        host.style.minHeight = prior.height;
+        if (prior.busy === null) host.removeAttribute("aria-busy"); else host.setAttribute("aria-busy", prior.busy);
+        if (active === run) active = null;
+        resolveReady(Boolean(success)); resolveEnter?.(Boolean(success));
+      }
+      run.cancel = () => restore(false);
+      run.skipMotion = () => {
+        if (run.closed) return;
+        if (run.timer !== null) { win.clearTimeout(run.timer); run.timer = null; }
+        host.classList.remove("view-leaving", "view-entering");
+        if (run.phase === "entering") restore(true);
+        else { run.phase = "fetching"; resolveReady(true); }
+      };
+      run.finish = () => {
+        if (run.closed || !isCurrent()) { restore(false); return Promise.resolve(false); }
+        run.phase = "entering";
+        host.classList.remove("view-leaving");
+        if (reduced?.matches || doc.visibilityState === "hidden") { restore(true); return Promise.resolve(true); }
+        host.classList.add("view-entering");
+        return new Promise(resolve => {
+          resolveEnter = resolve;
+          run.timer = win.setTimeout(() => { run.timer = null; restore(isCurrent()); }, 200);
+        });
+      };
+      active = run;
+      host.inert = true;
+      host.setAttribute("aria-busy", "true");
+      const height = Math.ceil(host.getBoundingClientRect().height);
+      if (height > 0) host.style.minHeight = `${height}px`;
+      if (reduced?.matches || doc.visibilityState === "hidden" || !host.hasChildNodes()) run.skipMotion();
+      else {
+        host.classList.add("view-leaving");
+        run.timer = win.setTimeout(() => {
+          run.timer = null;
+          if (!isCurrent()) restore(false); else { run.phase = "fetching"; resolveReady(true); }
+        }, 80);
+      }
+      return run;
+    }
+    win.AttendanceDraftViews = { begin, cancel: () => active?.cancel() };
+    const workspace = doc.getElementById("workspace");
+    if (workspace && win.MutationObserver) {
+      const observer = new win.MutationObserver(() => { if (active && (!active.isCurrent() || workspace.hidden || !active.host.isConnected)) active.cancel(); });
+      observer.observe(workspace, { attributes: true, attributeFilter: ["hidden"], childList: true, subtree: true });
+    }
+    win.addEventListener("pagehide", () => active?.cancel());
+    doc.addEventListener("visibilitychange", () => { if (doc.visibilityState === "hidden") active?.skipMotion(); });
+    const preference = () => { if (reduced?.matches) active?.skipMotion(); };
+    if (reduced?.addEventListener) reduced.addEventListener("change", preference); else reduced?.addListener?.(preference);
+  }
+
+  function installAuthTabs(doc, win) {
+    const card = doc.querySelector(".auth-card"), reduced = win.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!card) return;
+    let active = null;
+    function cancel() {
+      if (!active) return;
+      const run = active; active = null;
+      if (run.frame !== null) win.cancelAnimationFrame(run.frame);
+      if (run.timer !== null) win.clearTimeout(run.timer);
+      run.panel?.classList.remove("auth-panel-entering");
+      card.classList.remove("auth-height-changing");
+      card.style.height = run.priorHeight;
+    }
+    function before() {
+      const height = card.getBoundingClientRect().height;
+      cancel();
+      return { height, priorHeight: card.style.height };
+    }
+    function after(snapshot, panel) {
+      if (!snapshot || !panel || reduced?.matches || doc.visibilityState === "hidden") return;
+      const targetHeight = card.getBoundingClientRect().height;
+      const run = { panel, priorHeight: snapshot.priorHeight, frame: null, timer: null };
+      active = run;
+      card.style.height = `${Math.round(snapshot.height)}px`;
+      card.classList.add("auth-height-changing");
+      panel.classList.add("auth-panel-entering");
+      card.getBoundingClientRect();
+      run.frame = win.requestAnimationFrame(() => {
+        run.frame = null;
+        if (active !== run) return;
+        card.style.height = `${Math.round(targetHeight)}px`;
+        run.timer = win.setTimeout(() => { if (active === run) cancel(); }, 210);
+      });
+    }
+    win.AttendanceDraftTabs = { before, after, cancel };
+    win.addEventListener("resize", cancel);
+    win.addEventListener("pagehide", cancel);
+    doc.addEventListener("visibilitychange", () => { if (doc.visibilityState === "hidden") cancel(); });
+    const preference = () => { if (reduced?.matches) cancel(); };
+    if (reduced?.addEventListener) reduced.addEventListener("change", preference); else reduced?.addListener?.(preference);
+  }
+
+  installInlineValidation(document);
+  installTouchFeedback(document, window);
+  installViewTransitions(document, window);
+  installAuthTabs(document, window);
+})();
+/* END GLASS DRAFT PRESENTATION HELPERS */

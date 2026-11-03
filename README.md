@@ -101,6 +101,45 @@ that raw allocation **plus** database/WAL overhead and existing data. Increase
 the cohort/budget only after measuring actual usage and confirming capacity;
 do not turn on the storage-ready flag solely because a config value was saved.
 
+## Email sign-in and password recovery
+
+New accounts use their email address to sign in. Existing account identifiers
+continue to work until an administrator assigns an email in People. That update
+retains the account ID, registered browser, classes and attendance, but ends its
+sessions so the person signs in with the new address. Only an administrator can
+replace a registered browser. Changing or recovering a password retains it.
+
+People can change their password in Your account by confirming their current
+password. A successful change ends every session for that account. Forgotten
+password recovery uses a six-digit emailed code valid for ten minutes and five
+attempts; requesting another code invalidates the earlier one. Recovery does not
+automatically sign the person in or register another browser.
+
+Email delivery is **off by default**. Until a working SMTP service is configured,
+the page reports that email recovery is unavailable. No service has been
+provisioned and no sender credentials are included in this source. Configure
+these private environment variables only when ready to enable real delivery:
+
+| Name | Required value |
+| --- | --- |
+| `ATTENDANCE_RESET_EMAIL_ENABLED` | `1` to enable; otherwise leave off |
+| `ATTENDANCE_SMTP_HOST` | Your SMTP provider's hostname |
+| `ATTENDANCE_SMTP_PORT` | Provider's TLS port, normally `587` or `465` |
+| `ATTENDANCE_SMTP_MODE` | `starttls` for explicit TLS or `ssl` for implicit TLS |
+| `ATTENDANCE_SMTP_FROM` | Sender email approved by the provider |
+| `ATTENDANCE_SMTP_USERNAME`, `ATTENDANCE_SMTP_PASSWORD` | Provider credentials, both supplied or both absent |
+| `ATTENDANCE_PASSWORD_RESET_SECRET` | A separate random 32-byte secret encoded as 64 hexadecimal characters |
+
+Keep the reset secret stable across restarts and the same on every instance;
+changing it invalidates pending recovery codes. Do not reuse a database password,
+bridge token or Cloudflare encryption key. Delivery requires a provider that
+permits the chosen sender and a working network connection. TLS certificate
+verification is enforced. Actual delivery and provider configuration still need
+an owner-controlled test before enabling email recovery for students.
+
+Account changes add only two recovery tables and an index to the existing
+SQLite/PostgreSQL schema; they do not recreate users or replace the database.
+
 ## Candidate deployment and data preservation
 
 Use the existing private repository. The repository root must contain

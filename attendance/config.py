@@ -40,8 +40,28 @@ class AppConfig:
     capture_v2_upload_seconds: int = 180
     capture_v2_tail_seconds: float = .5
     capture_v2_min_score_raw: float = .5
+    reset_email_enabled: bool = False
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_mode: str = "starttls"
+    smtp_from: str = ""
+    smtp_username: str | None = field(default=None, repr=False)
+    smtp_password: str | None = field(default=None, repr=False)
+    password_reset_secret: str | None = field(default=None, repr=False)
 
     def __post_init__(self):
+        if type(self.reset_email_enabled) is not bool:
+            raise ValueError("Choose an explicit email-recovery flag")
+        if self.reset_email_enabled:
+            from .security import email_address
+            if (not isinstance(self.smtp_host, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", self.smtp_host)
+                    or type(self.smtp_port) is not int or not 1 <= self.smtp_port <= 65535
+                    or self.smtp_mode not in {"starttls", "ssl"}
+                    or bool(self.smtp_username) != bool(self.smtp_password)
+                    or not isinstance(self.password_reset_secret, str)
+                    or not re.fullmatch(r"[a-fA-F0-9]{64}", self.password_reset_secret)):
+                raise ValueError("Email recovery requires TLS SMTP settings and a private 32-byte hex reset secret")
+            object.__setattr__(self, "smtp_from", email_address(self.smtp_from))
         if (type(self.capture_v2_enabled) is not bool or type(self.capture_v2_storage_ready) is not bool
                 or type(self.capture_v2_storage_bytes) is not int or not 33554432 <= self.capture_v2_storage_bytes <= 68719476736
                 or type(self.capture_v2_wait_seconds) is not int or not 1 <= self.capture_v2_wait_seconds <= 300
@@ -130,6 +150,14 @@ class AppConfig:
             raise ValueError("Set ATTENDANCE_ORIGIN to the approved HTTPS origin (or explicit loopback development origin)")
         root = Path(__file__).resolve().parents[1]
         return cls(origin=origin, database_path=Path(os.environ.get("ATTENDANCE_DB", root / "private" / "attendance.sqlite3")),
+                   reset_email_enabled=os.environ.get("ATTENDANCE_RESET_EMAIL_ENABLED") == "1",
+                   smtp_host=os.environ.get("ATTENDANCE_SMTP_HOST", ""),
+                   smtp_port=int(os.environ.get("ATTENDANCE_SMTP_PORT", "587")),
+                   smtp_mode=os.environ.get("ATTENDANCE_SMTP_MODE", "starttls"),
+                   smtp_from=os.environ.get("ATTENDANCE_SMTP_FROM", ""),
+                   smtp_username=os.environ.get("ATTENDANCE_SMTP_USERNAME") or None,
+                   smtp_password=os.environ.get("ATTENDANCE_SMTP_PASSWORD") or None,
+                   password_reset_secret=os.environ.get("ATTENDANCE_PASSWORD_RESET_SECRET") or None,
                    capture_v2_enabled=os.environ.get("ATTENDANCE_V2_ENABLED") == "1",
                    capture_v2_storage_ready=os.environ.get("ATTENDANCE_V2_STORAGE_READY") == "1",
                    capture_v2_storage_bytes=int(os.environ.get("ATTENDANCE_V2_STORAGE_BYTES", str(4*1024*1024*1024))),

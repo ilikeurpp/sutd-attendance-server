@@ -29,14 +29,14 @@ class Input(BaseModel):
 
 class ChallengeInput(Input):
     action: Literal["enrollment", "login", "reauthenticate"]
-    login_name: str = Field(min_length=3, max_length=64)
+    login_name: str = Field(min_length=3, max_length=254)
     lesson_id: str | None = Field(default=None, max_length=64)
     invitation_token: str | None = Field(default=None, max_length=128)
     public_jwk: dict[str, Any] | None = None
 
 
 class LoginInput(Input):
-    login_name: str = Field(min_length=3, max_length=64)
+    login_name: str = Field(min_length=3, max_length=254)
     password: str = Field(max_length=128)
     challenge_id: str = Field(min_length=1, max_length=128)
     signature: str = Field(min_length=1, max_length=256)
@@ -52,7 +52,8 @@ class ReasonInput(Input):
 
 
 class CreateUserInput(ReasonInput):
-    login_name: str = Field(min_length=3, max_length=64)
+    email: str | None = Field(default=None, min_length=3, max_length=254)
+    login_name: str | None = Field(default=None, min_length=3, max_length=254)
     display_name: str = Field(min_length=1, max_length=100)
     role: Literal["student", "lecturer", "admin"]
     password: str = Field(min_length=12, max_length=128)
@@ -60,6 +61,25 @@ class CreateUserInput(ReasonInput):
 
 class ResetPasswordInput(ReasonInput):
     password: str = Field(min_length=12, max_length=128)
+
+
+class AccountEmailInput(ReasonInput):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class OwnPasswordInput(Input):
+    current_password: str = Field(max_length=128)
+    new_password: str = Field(min_length=12, max_length=128)
+
+
+class PasswordResetRequestInput(Input):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class PasswordResetCompleteInput(Input):
+    request_id: str = Field(min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]+$")
+    code: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
+    new_password: str = Field(min_length=12, max_length=128)
 
 
 class ActiveInput(ReasonInput):
@@ -126,7 +146,7 @@ def app_error_response(exc):
                           retry_after_seconds=getattr(exc, "retry_after_seconds", None))
 
 
-def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None, playback_builder=None, worker_autostart=True, hub_player=None) -> FastAPI:
+def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None, playback_builder=None, worker_autostart=True, hub_player=None, mail_sender=None) -> FastAPI:
     config = config or AppConfig.from_env()
     if capture_runtime is None and config.model_bundle_manifest is not None:
         try:
@@ -139,7 +159,7 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
     if hub_player is None and config.playback_mode == "pi_alsa":
         from .hub_audio import AlsaHubPlayer
         hub_player = AlsaHubPlayer(config.alsa_device)
-    service = AuthService(config, clock, capture_runtime=capture_runtime, playback_builder=playback_builder, hub_player=hub_player)
+    service = AuthService(config, clock, capture_runtime=capture_runtime, playback_builder=playback_builder, hub_player=hub_player, mail_sender=mail_sender)
     @asynccontextmanager
     async def lifespan(app):
         if worker_autostart and not config.capture_v2_enabled:
@@ -151,6 +171,7 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
             if callable(getattr(capture_runtime, "close", None)):
                 capture_runtime.close()
             service.stop_capture_worker()
+            service.password_recovery.close()
     app = FastAPI(title="Acoustic attendance", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.service, app.state.store, app.state.config = service, service.store, config
     slots = threading.BoundedSemaphore(150)
@@ -352,6 +373,26 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
     def me(request: Request):
         return service.me(actor(request))
 
+    @app.post("/api/me/password")
+    def own_password(data: OwnPasswordInput, request: Request):
+        value = service.change_own_password(actor(request), data.current_password, data.new_password,
+                                            hash_deadline=request.state.hash_deadline)
+        response = JSONResponse(value)
+        response.delete_cookie(config.cookie_name("session"), path="/", secure=config.secure_cookies, httponly=True, samesite="strict")
+        return response
+
+    @app.post("/api/auth/password-reset/request")
+    def request_password_reset(data: PasswordResetRequestInput, request: Request):
+        return service.password_recovery.request(context(request), data.email, ip(request))
+
+    @app.post("/api/auth/password-reset/complete")
+    def complete_password_reset(data: PasswordResetCompleteInput, request: Request):
+        value = service.password_recovery.complete(context(request), data.request_id, data.code, data.new_password)
+        response = JSONResponse(value)
+        # Recovery never authenticates or changes a registered browser key.
+        response.delete_cookie(config.cookie_name("session"), path="/", secure=config.secure_cookies, httponly=True, samesite="strict")
+        return response
+
     @app.get("/api/admin/users")
     def users(request: Request):
         return service.list_users(actor(request))
@@ -363,6 +404,10 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
     @app.post("/api/admin/users/{user_id}/invitation")
     def invitation(user_id: str, data: ReasonInput, request: Request):
         return service.invite_user(actor(request), user_id, data.reason)
+
+    @app.put("/api/admin/users/{user_id}/email")
+    def account_email(user_id: str, data: AccountEmailInput, request: Request):
+        return service.set_email(actor(request), user_id, data.email, data.reason)
 
     @app.post("/api/admin/users/{user_id}/device-reset")
     def device_reset(user_id: str, data: ReasonInput, request: Request):
