@@ -401,3 +401,9 @@ html:has(body.liquid-ui),.liquid-ui,.liquid-ui *{
   html:has(body.liquid-ui)::-webkit-scrollbar-track,.liquid-ui::-webkit-scrollbar-track,.liquid-ui *::-webkit-scrollbar-track{background:Canvas}
   html:has(body.liquid-ui)::-webkit-scrollbar-thumb,.liquid-ui::-webkit-scrollbar-thumb,.liquid-ui *::-webkit-scrollbar-thumb{background:ButtonText;background-clip:padding-box}
 }
+
+/* Standard tables already wrap plain cell values. Protect only that text,
+   retaining the translucent table, name layout and separate action controls. */
+.liquid-ui .table-wrap tbody td>span:not(.status){display:inline-block;max-width:100%;padding:3px 8px;border-radius:8px;background:rgba(255,255,255,.35);color:#244b40;font-weight:600;line-height:1.45}
+.liquid-ui .table-wrap tbody td>div>strong{display:table;width:fit-content;max-width:100%;padding:3px 8px;border-radius:8px;background:rgba(255,255,255,.35);color:#244b40;font-weight:650;line-height:1.45}
+.liquid-ui .table-wrap tbody td>div>.subtle{padding:3px 8px;background:rgba(255,255,255,.35);color:#244b40;font-weight:600;line-height:1.45}
