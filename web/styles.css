@@ -424,3 +424,107 @@ html:has(body.liquid-ui),.liquid-ui,.liquid-ui *{
 /* field() groups are nested divs in these dialogs. Direct form-input margins
    do not apply, so leave 18px only between adjacent real field groups. */
 .liquid-ui dialog.operation-dialog form>div:has(>label)+div:has(>label){margin-top:18px}
+
+/* Live glass: one stationary, rounded material per outer surface. The backdrop
+   is softened, not the text or the original campus image. Opaque fallback first. */
+.liquid-ui .auth-card,
+.liquid-ui .sutd-identity,
+.liquid-ui .workspace-top,
+.liquid-ui .workspace-nav,
+.liquid-ui #workspace-content,
+.liquid-ui dialog{
+  background:rgba(249,253,251,.94);
+  background-clip:padding-box;
+  filter:none!important;
+  transform:none!important;
+  translate:none!important;
+  scale:none!important;
+  rotate:none!important;
+  opacity:1;
+  will-change:auto;
+}
+/* Filtering stays on these six owners only. Existing global none rules keep
+   nested panels, labels, controls and glow pseudos free of recursive blur. */
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .liquid-ui .auth-card,
+  .liquid-ui .sutd-identity,
+  .liquid-ui .workspace-top,
+  .liquid-ui .workspace-nav,
+  .liquid-ui #workspace-content,
+  .liquid-ui dialog{
+    background:rgba(249,253,251,.64);
+    -webkit-backdrop-filter:blur(18px) saturate(.78) contrast(.72) brightness(.84)!important;
+    backdrop-filter:blur(18px) saturate(.78) contrast(.72) brightness(.84)!important;
+  }
+}
+/* Border-radius clips backdrop sampling without oversized pseudo elements.
+   Preserve the real scrolling containers and their focus-ring inner gutters. */
+.liquid-ui .sutd-identity{overflow:clip}
+.liquid-ui .auth-card,
+.liquid-ui dialog[open]{animation:none}
+.liquid-ui .auth-card>.auth-title,
+.liquid-ui .auth-card>.tabs,
+.liquid-ui dialog[open]>form{animation:glass-content-arrive .20s cubic-bezier(.2,.75,.2,1) both}
+@keyframes glass-content-arrive{
+  from{opacity:0;transform:translateY(4px)}
+  to{opacity:1;transform:none}
+}
+/* With a shared legible material behind each section, plain text needs no
+   separate white pill. Keep its existing size, weight and spacing. */
+.liquid-ui #role-label,
+.liquid-ui .class-card>.eyebrow,
+.liquid-ui label,
+.liquid-ui .info-item>span,
+.liquid-ui .info-item>strong,
+.liquid-ui .session-clock,
+.liquid-ui td .subtle,
+.liquid-ui .table-wrap tbody td>span:not(.status),
+.liquid-ui .table-wrap tbody td>div>strong,
+.liquid-ui .table-wrap tbody td>div>.subtle{
+  background:transparent;
+  color:#234239;
+}
+.liquid-ui #role-label,
+.liquid-ui .class-card>.eyebrow,
+.liquid-ui .session-clock{border-color:transparent}
+.liquid-ui .auth-title p,
+.liquid-ui .muted,
+.liquid-ui .small-note,
+.liquid-ui .subtle,
+.liquid-ui .section-heading p,
+.liquid-ui .class-card p,
+.liquid-ui dialog p,
+.liquid-ui .recording-progress-label,
+.liquid-ui .empty,
+.liquid-ui .workspace-nav button:not(.active){color:#28423b}
+/* Follow the owner's existing reduced-motion preference, and retain a stronger
+   material when transparency/contrast preferences ask for one. */
+@media(prefers-reduced-motion:reduce){
+  .liquid-ui .auth-card>.auth-title,
+  .liquid-ui .auth-card>.tabs,
+  .liquid-ui dialog[open]>form{animation:none!important;transform:none}
+}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
+  .liquid-ui .auth-card,
+  .liquid-ui .sutd-identity,
+  .liquid-ui .workspace-top,
+  .liquid-ui .workspace-nav,
+  .liquid-ui #workspace-content,
+  .liquid-ui dialog{
+    background:rgba(249,253,251,.94);
+    -webkit-backdrop-filter:none!important;
+    backdrop-filter:none!important;
+  }
+}
+@media(forced-colors:active){
+  .liquid-ui .auth-card,
+  .liquid-ui .sutd-identity,
+  .liquid-ui .workspace-top,
+  .liquid-ui .workspace-nav,
+  .liquid-ui #workspace-content,
+  .liquid-ui dialog{
+    background:Canvas;
+    -webkit-backdrop-filter:none!important;
+    backdrop-filter:none!important;
+  }
+}
