@@ -103,8 +103,51 @@ do not turn on the storage-ready flag solely because a config value was saved.
 
 ## Email sign-in and password recovery
 
+Under **Your account**, every signed-in role can change its email by entering
+the new address and current password. A changed address ends that account's
+sessions; sign in again with the new email using the same registered browser.
+Submitting the current address leaves the session unchanged. This does not send
+an email or prove mailbox ownership. Sender setup for password recovery remains
+separate below.
+
+Administrator-issued access invitations have no time limit. Each code is bound
+to its account and can be used once. Issuing a replacement or resetting browser
+access invalidates the earlier code. Previously used, revoked or already-expired
+codes remain invalid after this update. An invitation still requires the
+account password and the normal browser-enrollment proof.
+
+Administrators can select entries in **Activity** and choose **Delete selected**,
+or use an entry's **Delete** button. **Delete all** includes older entries beyond
+the visible page and leaves entries added after the view loaded. Confirmation moves those entries to
+**Deleted**. Select that view to restore individual or selected entries. Original
+event contents and timestamps are retained; deletion and restoration are
+recorded as new activities. Select all applies to the displayed entries only.
+
+This update adds Activity visibility and attendance history tables and upgrades the managed
+database from schema 4 to schema 5 without recreating accounts, classes,
+attendance or enrolled browser keys. Keep a completed managed backup before
+upgrading. After upgrade, retain the schema-5-compatible backend when reverting
+website styling. Earlier complete schema-4 server packages will reject the newer
+database; they are not a full-runtime rollback. Do not restore an older database
+merely to change the website's appearance.
+
+### Session attendance history
+
+Reuse the same class for each meeting and open a new session for each date.
+Closing a session records an absence for each rostered student who sent no
+recording. Submitted recordings keep their verification outcome, and an
+existing lecturer decision takes precedence. Students can filter their
+closed-session history by Singapore dates and request one lecturer review of an
+absence per session. The assigned lecturer sees pending requests in **Class
+sessions** and can resolve them using **Review attendance**.
+
+Attendance CSVs include the class, session name, and Singapore date and time.
+Older sessions retain recorded attendance and manual decisions. Automatic
+absences are applied to sessions closed with this update, using the roster at
+the time of closure.
+
 New accounts use their email address to sign in. Existing account identifiers
-continue to work until an administrator assigns an email in People. That update
+continue to work until the account's email is updated. That update
 retains the account ID, registered browser, classes and attendance, but ends its
 sessions so the person signs in with the new address. Only an administrator can
 replace a registered browser. Changing or recovering a password retains it.
@@ -137,7 +180,7 @@ permits the chosen sender and a working network connection. TLS certificate
 verification is enforced. Actual delivery and provider configuration still need
 an owner-controlled test before enabling email recovery for students.
 
-Account changes add only two recovery tables and an index to the existing
+Password recovery adds two recovery tables and an index to the existing
 SQLite/PostgreSQL schema; they do not recreate users or replace the database.
 
 ## Candidate deployment and data preservation

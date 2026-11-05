@@ -1,0 +1,12 @@
+**/__pycache__/
+**/*.pyc
+tests/
+work/
+private/
+.env
+.env.*
+*.pem
+*.key
+*.token
+*.sqlite*
+*.zip
