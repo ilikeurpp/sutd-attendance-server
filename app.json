@@ -1,0 +1,26 @@
+{
+  "name": "SUTD attendance portal",
+  "description": "Authenticated attendance portal with local classroom Pi verification",
+  "stack": "heroku-24",
+  "buildpacks": [{"url": "heroku/python"}],
+  "env": {
+    "ATTENDANCE_ORIGIN": {"value": "https://sutd-attendance-bddd96522da2.herokuapp.com"},
+    "ATTENDANCE_BRIDGE_TOKEN": {"description": "The separate Pi bridge token; set manually and keep private", "required": true},
+    "ATTENDANCE_PI_DEVICE_ID": {"value": "pi-classroom-01"},
+    "ATTENDANCE_CAPTURE_ENABLED": {"value": "1"},
+    "ATTENDANCE_PLAYBACK_MODE": {"value": "pi_alsa"},
+    "ATTENDANCE_MIN_SCORE_RAW": {"value": "0.5"},
+    "ATTENDANCE_V2_ENABLED": {"description": "Leave 0 until matching Pi/runtime, storage and end-to-end gates pass", "value": "0"},
+    "ATTENDANCE_V2_STORAGE_READY": {"description": "Owner confirms managed storage capacity before changing to 1", "value": "0"},
+    "ATTENDANCE_V2_STORAGE_BYTES": {"description": "Logical byte budget; does not provision database capacity", "value": "4294967296"},
+    "ATTENDANCE_V2_MODEL_ID": {"description": "Exact final temporal export manifest SHA256", "required": false},
+    "ATTENDANCE_V2_RULE_ID": {"description": "Exact final operating rule file SHA256", "required": false},
+    "ATTENDANCE_V2_MIN_SCORE_RAW": {"description": "New raw score cutoff, not a calibrated probability", "value": "0.5"},
+    "ATTENDANCE_V2_WAIT_SECONDS": {"value": "300"},
+    "ATTENDANCE_V2_UPLOAD_SECONDS": {"value": "180"},
+    "ATTENDANCE_V2_TAIL_SECONDS": {"value": "0.5"},
+    "WEB_CONCURRENCY": {"value": "1"},
+    "OPENBLAS_NUM_THREADS": {"value": "1"},
+    "OMP_NUM_THREADS": {"value": "1"}
+  }
+}

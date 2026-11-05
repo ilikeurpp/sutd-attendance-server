@@ -1,0 +1,57 @@
+{
+  "schema": "attendance-cue-crop-v1",
+  "sample_rate_hz": 32000,
+  "capture_sample_rates_hz": [32000, 44100, 48000],
+  "capture_format": "44-byte RIFF WAVE PCM format1 mono signed16 little-endian; exact RIFF/data lengths; no other chunks",
+  "max_capture_seconds": 12.0,
+  "max_upload_bytes": 1152044,
+  "waiting_ring_seconds": 2.0,
+  "max_armed_seconds": 60.0,
+  "cue": {
+    "kind": "linear_chirp_sine",
+    "start_hz": 1000.0,
+    "end_hz": 4500.0,
+    "duration_seconds": 0.2,
+    "amplitude": 0.2,
+    "phase_radians": 0.0,
+    "fade_seconds": 0.005,
+    "fade_kind": "half_cosine_in_out_including_endpoints"
+  },
+  "guard_seconds": 0.5,
+  "canonical": {
+    "seconds": 7.5,
+    "samples": 240000,
+    "preroll_seconds": 1.0,
+    "tone_seconds": 1.0,
+    "gap_seconds": 0.5,
+    "postroll_seconds": 1.0,
+    "digit_count": 4,
+    "frequency_hz_by_digit": {"0":1500,"1":1800,"2":2100,"3":2400,"4":2700,"5":3000,"6":3300,"7":3600,"8":3900,"9":4200},
+    "tone_amplitude": 0.12,
+    "tone_fade_seconds": 0.01
+  },
+  "broadcast_seconds": 8.2,
+  "broadcast_samples": 262400,
+  "resampler": {
+    "implementation": "scipy.signal.resample_poly",
+    "window": "kaiser5.0",
+    "filter_boundary": "constant_zero_filter_extension_only",
+    "coverage": "retain only floor(native_count*32000/native_rate) observed-duration samples; never append samples to complete a crop"
+  },
+  "locator": {
+    "version": "normalized-cue-v1",
+    "minimum_abs_correlation": 0.25,
+    "consistent_segments": 4,
+    "minimum_segment_correlation": 0.15,
+    "distinct_peak_seconds": 0.05,
+    "maximum_raw_candidates": 64,
+    "expected_code_input": false,
+    "model_score_input": false,
+    "ambiguity_policy": "reject multiple segment-consistent cue candidates, including truncated candidates; never select by digit/model score",
+    "missing_data_policy": "reject incomplete observed interval; no zero fill or reconstruction",
+    "scope": "public marker localization and sample coverage only; not tone presence/currentness/authenticity"
+  },
+  "physical_classroom_verified": false,
+  "physical_presence_verified": false,
+  "attendance_authority": false
+}
