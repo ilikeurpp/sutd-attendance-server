@@ -305,7 +305,7 @@
         const recording = latestCapture ? describe(latestCapture) : lesson.state === "closed" ? "—" : live?.ready ? "Ready" : live?.eligible ? "Admitted" : "Waiting";
         return `${user.student_id}:${user.display_name}:${user.login_name}:${recording}:${user.attendance}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}`;
       }).join(";")}`;
-      if (signature !== lastRosterSignature && !roster.matches(":active")) {
+      if (signature !== lastRosterSignature && !roster.matches?.(":active")) {
         lastRosterSignature = signature;
         const table=node("table"),head=node("thead"),header=node("tr"),body=node("tbody");
         ["Student","Recording","Attendance","Action"].forEach(value=>header.append(node("th",value)));head.append(header);table.append(head);

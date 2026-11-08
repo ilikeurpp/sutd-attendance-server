@@ -599,13 +599,14 @@
     const content = $("workspace-content"); content.replaceChildren(heading("Classes", "Assign lecturers and manage student rosters.", () => openView("classes", classes)));
     const cards = node("div", null, "cards");
     for (const item of data.classes) {
-      const card = node("div", null, "class-card");
+      const card = node("div", null, "class-card"), cardActions = node("div", null, "class-card-actions");
       card.append(node("span", "CLASS", "eyebrow"), node("h3", item.name), node("p", `Lecturer: ${item.lecturer_name}`));
-      card.append(
+      cardActions.append(
         button("Manage roster", () => openView("classes", value => adminRoster(value, item))),
         button("Change lecturer", () => operation(`Lecturer for ${item.name}`, [{ name: "lecturer_id", label: "Lecturer", type: "select", choices: lecturers.map(user => ({ value: user.id, label: user.display_name })), initial: item.lecturer_id }, reason], body => request(`/api/admin/classes/${item.id}/lecturer`, "PUT", body), () => openView("classes", classes))),
         button("Delete class", () => operation(`Delete ${item.name}`, [reason], body => request(`/api/admin/classes/${item.id}`, "DELETE", body), async () => { await openView("classes", classes); message("global-message", "Class deleted.", "success"); }), "secondary danger")
       );
+      card.append(cardActions);
       cards.append(card);
     }
     content.append(data.classes.length ? cards : empty("No classes yet", "Create a lecturer account, then add a class and its roster."));
@@ -620,10 +621,23 @@
     const rows = data.students.map(user => [user.login_name, user.display_name, user.active ? "Active" : "Inactive", button("Remove", () => operation(`Remove ${user.login_name} from ${item.name}`, [reason], body => request(`/api/admin/classes/${item.id}/enrolments/${user.id}`, "DELETE", body), () => openView("classes", value => adminRoster(value, item))), "secondary danger")]);
     content.append(rows.length ? table(["Account ID", "Student", "Account", "Action"], rows) : empty("No students enrolled", "Add a student account below."));
     const enrolled = new Set(data.students.map(user => user.id)); const available = accounts.users.filter(user => user.role === "student" && user.active && !enrolled.has(user.id));
-    if (available.length) { const panel = node("div", null, "panel"); panel.style.marginTop = "24px"; panel.append(node("h3", "Add a student")); const form = node("form", null, "form-grid"); field(form, "Student", "student_id", "select", available.map(user => ({ value: user.id, label: `${user.display_name} (${user.login_name})` }))); field(form, reason.label, "reason", "textarea"); const submit = node("button", "Add student", "primary"); submit.type = "submit"; form.append(submit); panel.append(form); content.append(panel); form.addEventListener("submit", event => { event.preventDefault(); busy(form, async () => { await request(`/api/admin/classes/${item.id}/enrolments`, "POST", formData(form)); await openView("classes", value => adminRoster(value, item)); }); }); }
-    const backActions = node("div", null, "actions roster-back-actions");
-    backActions.append(button("Back to classes", () => openView("classes", classes), "ghost"));
-    content.append(backActions);
+    const backBtn = button("Back to classes", () => openView("classes", classes), "secondary");
+    if (available.length) {
+      const panel = node("div", null, "panel"); panel.style.marginTop = "24px"; panel.append(node("h3", "Add a student"));
+      const form = node("form", null, "form-grid");
+      field(form, "Student", "student_id", "select", available.map(user => ({ value: user.id, label: `${user.display_name} (${user.login_name})` })));
+      field(form, reason.label, "reason", "textarea");
+      const formActions = node("div", null, "actions full roster-form-actions");
+      const submit = node("button", "Add student", "primary"); submit.type = "submit";
+      formActions.append(submit, backBtn);
+      form.append(formActions);
+      panel.append(form); content.append(panel);
+      form.addEventListener("submit", event => { event.preventDefault(); busy(form, async () => { await request(`/api/admin/classes/${item.id}/enrolments`, "POST", formData(form)); await openView("classes", value => adminRoster(value, item)); }); });
+    } else {
+      const backActions = node("div", null, "actions roster-back-actions");
+      backActions.append(backBtn);
+      content.append(backActions);
+    }
   }
   function confirmAuditAction(version, eventIds, deleted, throughId = null) {
     const actorId = state.user?.id, epoch = state.epoch, ids = [...new Set(eventIds)];
@@ -1087,7 +1101,7 @@
       const max = Math.max(min, Math.min(240, win.innerHeight * .4));
       const borders = (Number.parseFloat(style.borderTopWidth) || 0) + (Number.parseFloat(style.borderBottomWidth) || 0);
       field.style.height = "auto";
-      const needed = Math.ceil(field.scrollHeight + borders);
+      const needed = field.scrollHeight <= Math.ceil(min - borders) ? min : Math.ceil(field.scrollHeight + borders);
       field.style.height = `${Math.max(min, Math.min(max, needed))}px`;
       field.style.overflowY = needed > max ? "auto" : "hidden";
     }
