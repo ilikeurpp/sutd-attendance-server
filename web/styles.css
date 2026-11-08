@@ -672,3 +672,31 @@ html:has(#workspace:not([hidden])){scrollbar-gutter:stable}
   .student-history-table tbody td:nth-child(5){grid-column:1/-1}
   .student-history-table .attendance-history-review button{margin:3px 0 0;min-height:44px;width:100%}
 }
+
+/* Fix form-grid select overflow, roster back-button spacing, and remove internal auth-card scrolling */
+.form-grid>*{min-width:0}
+.form-grid :is(input,select,textarea){min-width:0;max-width:100%}
+.liquid-ui select{width:100%;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.liquid-ui #workspace-content>select{max-width:420px}
+.liquid-ui .panel,.liquid-ui .class-card,.liquid-ui .table-wrap,.liquid-ui .empty{max-width:100%;min-width:0}
+.roster-back-actions{justify-content:flex-start;margin-top:20px}
+.token-box{margin:0 0 22px}
+.capture-panel>.capture-session-actions{justify-content:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:0}
+.capture-panel>.capture-session-actions>.danger{margin-left:auto}
+
+html:has(#auth-view:not([hidden])){min-height:100%;height:auto;overflow-x:hidden;overflow-y:auto}
+.liquid-ui:has(#auth-view:not([hidden])){min-height:100vh;min-height:100svh;height:auto;overflow:visible;display:flex;flex-direction:column}
+.liquid-ui:has(#auth-view:not([hidden])) .site-header{flex:0 0 auto;height:auto;min-height:88px;padding:14px 38px;width:100%}
+.liquid-ui:has(#auth-view:not([hidden])) main{flex:1 0 auto;min-height:0;width:100%;padding:8px 38px 24px;display:flex;align-items:center;justify-content:flex-end}
+.liquid-ui:has(#auth-view:not([hidden])) .auth-layout{max-height:none;margin:0 2% 0 auto}
+.liquid-ui:has(#auth-view:not([hidden])) .auth-card{display:flex;flex-direction:column;max-height:none;min-height:0;width:100%;padding:28px 32px;overflow:visible}
+.liquid-ui .auth-card>.auth-title{margin-bottom:18px}
+.liquid-ui .auth-card>.tabs{margin-bottom:18px}
+.liquid-ui .auth-card form>input,.liquid-ui .auth-card form>select,.liquid-ui .auth-card form>textarea{margin-bottom:14px}
+.liquid-ui .auth-card>[role="tabpanel"]{min-height:0;overflow:visible;scrollbar-gutter:auto;flex:0 0 auto;padding:9px;margin:-9px}
+@media(max-width:760px){
+  .liquid-ui:has(#auth-view:not([hidden])) .site-header{min-height:80px;padding:12px 20px}
+  .liquid-ui:has(#auth-view:not([hidden])) main{padding:8px 16px 24px;justify-content:center}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-layout{margin:0 auto}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:none;padding:24px 22px}
+}

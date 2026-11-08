@@ -645,6 +645,36 @@ class AuthService:
             self._audit(db, admin["id"], "assign_lecturer", class_id, reason)
             return {"class": self._class_view(self._class(db, class_id, admin))}
 
+    def delete_class(self, actor, class_id, reason):
+        clean_reason = checked_reason(reason)
+        with self.store.transaction() as db:
+            admin = self._authorized(db, actor, {"admin"})
+            class_row = self._class(db, class_id, admin)
+            if self.store.backend == "postgresql":
+                v2_exists = db.execute("SELECT to_regclass('public.capture_v2_rounds')").fetchone()[0] is not None
+            else:
+                v2_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='capture_v2_rounds'").fetchone() is not None
+            if v2_exists:
+                db.execute("DELETE FROM cloud_v2_jobs WHERE round_id IN (SELECT id FROM capture_rounds WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?))", (class_id,))
+                db.execute("DELETE FROM capture_v2_chunks WHERE recording_id IN (SELECT id FROM capture_attempts WHERE round_id IN (SELECT id FROM capture_rounds WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?)))", (class_id,))
+                db.execute("DELETE FROM capture_v2_recordings WHERE id IN (SELECT id FROM capture_attempts WHERE round_id IN (SELECT id FROM capture_rounds WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?)))", (class_id,))
+                db.execute("DELETE FROM capture_v2_rounds WHERE round_id IN (SELECT id FROM capture_rounds WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?))", (class_id,))
+            db.execute("DELETE FROM capture_result_proofs WHERE attempt_id IN (SELECT id FROM capture_attempts WHERE round_id IN (SELECT id FROM capture_rounds WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?)))", (class_id,))
+            db.execute("DELETE FROM capture_attempts WHERE round_id IN (SELECT id FROM capture_rounds WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?))", (class_id,))
+            db.execute("DELETE FROM capture_readiness WHERE round_id IN (SELECT id FROM capture_rounds WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?))", (class_id,))
+            db.execute("DELETE FROM capture_rounds WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?)", (class_id,))
+            db.execute("DELETE FROM attendance_review_requests WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?)", (class_id,))
+            db.execute("DELETE FROM lesson_attendance_roster WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?)", (class_id,))
+            db.execute("DELETE FROM lesson_attendance_snapshots WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?)", (class_id,))
+            db.execute("DELETE FROM attendance_decisions WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?)", (class_id,))
+            db.execute("DELETE FROM browser_locks WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?)", (class_id,))
+            db.execute("DELETE FROM challenges WHERE lesson_id IN (SELECT id FROM lessons WHERE class_id=?)", (class_id,))
+            db.execute("DELETE FROM lessons WHERE class_id=?", (class_id,))
+            db.execute("DELETE FROM enrolments WHERE class_id=?", (class_id,))
+            db.execute("DELETE FROM classes WHERE id=?", (class_id,))
+            self._audit(db, admin["id"], "delete_class", class_id, clean_reason)
+            return {"deleted": True, "class": self._class_view(class_row)}
+
     def roster(self, actor, class_id, *, admin=False):
         with self.store.connection() as db:
             user = self._authorized(db, actor, {"admin"} if admin else {"lecturer", "admin"})
