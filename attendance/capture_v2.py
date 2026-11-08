@@ -582,14 +582,17 @@ class CaptureV2:
                 attempt=self.service._attempt(db,job["recording_id"]);user=self.service._user(db,attempt["user_id"])
                 if result["status"]=="decoded":
                     score=result.get("min_score_raw");prediction=result.get("predicted_code")
+                    partial=result.get("metadata",{}).get("partial_code")
                     require(type(score) in (int,float) and math.isfinite(score) and 0<=score<=1 and isinstance(prediction,str) and re.fullmatch(r"[0-9]{4}",prediction),"pi_decoding","Invalid blind temporal decoding",422)
+                    require(partial is None or (isinstance(partial,str) and re.fullmatch(r"[0-9?]{4}",partial) and partial.count("?")<=1),"pi_decoding","Invalid blind temporal decoding",422)
                     within_window=True
                     if round_row["finished_at"] is not None and attempt["created_at"] is not None and attempt["sample_rate"] and attempt["sample_count"]:
                         recorded_seconds=attempt["sample_count"]/attempt["sample_rate"]
                         max_allowed_seconds=max(0.0,round_row["finished_at"]-attempt["created_at"])+self.config.capture_v2_tail_seconds+20.0
                         if recorded_seconds>max_allowed_seconds:
                             within_window=False
-                    status="verified" if within_window and user["active"] and user["generation"]==attempt["generation"] and prediction==round_row["private_code"] and score>=round_row["cutoff"] else "not_verified"
+                    code_matched=(prediction==round_row["private_code"]) or (isinstance(partial,str) and len(partial)==4 and partial.count("?")==1 and all(p==e for p,e in zip(partial,round_row["private_code"]) if p!="?"))
+                    status="verified" if within_window and user["active"] and user["generation"]==attempt["generation"] and code_matched and score>=round_row["cutoff"] else "not_verified"
                     result["backend_decision_rule"]={"raw_score_cutoff":round_row["cutoff"],"exact_code_required":True,"calibrated_probability":False,"within_playback_window":within_window}
                 else:
                     result["backend_decision_rule"]={"raw_score_cutoff":round_row["cutoff"],"exact_code_required":True,"calibrated_probability":False}
