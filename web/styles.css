@@ -610,9 +610,7 @@ html:has(body.liquid-ui),.liquid-ui,.liquid-ui *{
 .liquid-ui .field-error{margin:10px 1px 16px;line-height:1.55}
 .liquid-ui .form-grid .field-error,
 .liquid-ui .inline-form .field-error{margin:10px 1px 0}
-.liquid-ui form>input:has(+.field-error:not([hidden])),
-.liquid-ui form>select:has(+.field-error:not([hidden])),
-.liquid-ui form>textarea:has(+.field-error:not([hidden])),
+.liquid-ui form :is(input,select,textarea):has(+.field-error:not([hidden])),
 .liquid-ui #reset-password-fields>input:has(+.field-error:not([hidden])){margin-bottom:0}
 /* Reserve the same native gutter throughout signed-in view changes. The
    existing non-scrolling authentication rule retains its full-bleed canvas. */
@@ -627,6 +625,10 @@ html:has(#workspace:not([hidden])){scrollbar-gutter:stable}
 .attendance-history-review{white-space:nowrap}
 .attendance-review-badge{background:#fff2d7;color:#674206;margin-right:8px}
 .liquid-ui .attendance-review-badge{background:#fff2d7;color:#674206}
+.review-actions{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.review-actions .attendance-review-badge{margin-right:0;white-space:nowrap}
+.review-telemetry{margin-bottom:14px;line-height:1.6}
+.review-telemetry p{margin:4px 0}
 
 .session-history-heading,.session-date-filter,.session-history-flags,
 .capture-heading-badges,.capture-stage-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}

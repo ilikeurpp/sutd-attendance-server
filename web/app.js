@@ -56,7 +56,10 @@
           const current = store.getAll(IDBKeyRange.bound("account:", "account:\uffff"));
           old.onsuccess = () => { legacy = old.result || null; };
           current.onsuccess = () => { accounts = current.result || []; };
-        } else store.put(value, `account:${value.loginName}`);
+        } else {
+          store.put(value, `account:${value.loginName}`);
+          store.delete(`pending:${value.loginName}`);
+        }
         tx.oncomplete = () => {
           if (value !== undefined) { resolve(value); return; }
           const keys = new Map();
@@ -127,8 +130,12 @@
     state.epoch += 1;
     state.revision += 1;
     viewVersion += 1;
-    for (const controller of pending.keys()) controller.abort();
-    pending.clear();
+    for (const [controller, keepalive] of [...pending]) {
+      if (!keepalive) {
+        controller.abort();
+        pending.delete(controller);
+      }
+    }
     state.user = null;
     state.expires = 0;
     state.nav = null;
@@ -240,7 +247,7 @@
       state.dispose?.("session-renewal"); state.dispose = null;
       window.AttendanceRoundsV2?.clearAccount(state.user.id, state.expires).catch(() => {});
       state.epoch += 1; viewVersion += 1; state.nav = null;
-      for (const controller of pending.keys()) controller.abort();
+      for (const [controller, keepalive] of pending) if (!keepalive) controller.abort();
     }
     state.user = data.user;
     state.expires = expires;
@@ -372,9 +379,12 @@
     group.append(labelEl, input); form.append(group); return input;
   }
   function formData(form) { return Object.fromEntries(new FormData(form).entries()); }
-  function operation(title, specs, submit, onResult) {
+  function operation(title, specs, submit, onResult, infoNodes = []) {
     const dialog = node("dialog", null, "operation-dialog"); const form = node("form"); const error = node("div", null, "message error"); error.hidden = true;
-    form.append(node("h2", title)); specs.forEach(spec => field(form, spec.label, spec.name, spec.type, spec.choices, spec.initial));
+    form.append(node("h2", title));
+    const extra = Array.isArray(infoNodes) ? infoNodes : [infoNodes].filter(Boolean);
+    if (extra.length) form.append(...extra);
+    specs.forEach(spec => field(form, spec.label, spec.name, spec.type, spec.choices, spec.initial));
     const controls = node("div", null, "actions"); controls.append(button("Cancel", () => dialog.close()), node("button", "Confirm", "primary")); controls.lastChild.type = "submit";
     form.append(error, controls); dialog.append(form); document.body.append(dialog);
     dialog.addEventListener("close", () => { form.reset(); dialog.remove(); });
@@ -423,7 +433,17 @@
     const valid = () => current(version) && state.user?.id === accountId && state.epoch === epoch && state.expires === sessionExpiry && state.expires > Date.now()/1000 + state.clockOffset;
     const assertCurrent = () => { if (!valid()) throw new Error("Open the class again to continue."); };
     return { host: $("workspace-content"), current: valid,
-      request: (...args) => { assertCurrent(); return request(...args); },
+      request: (...args) => {
+        const keepalive = args[3]?.keepalive === true;
+        if (keepalive) {
+          if (!(Boolean(state.user) && state.user.id === accountId && state.epoch === epoch && state.expires === sessionExpiry)) {
+            throw new Error("Open the class again to continue.");
+          }
+        } else {
+          assertCurrent();
+        }
+        return request(...args);
+      },
       sign: async challenge => { assertCurrent(); const signature = await signCapture(challenge); assertCurrent(); return signature; },
       account: () => state.user, remaining: () => state.expires - (Date.now()/1000 + state.clockOffset),
       sessionExpiresAt: () => state.expires,
@@ -434,7 +454,7 @@
       },
       closeSession: role === "teacher" ? () => {
         assertCurrent();
-        return operation(`Close ${lesson.title}`, [reason], body => {
+        return operation(`Close ${lesson.class_name || lesson.title}`, [reason], body => {
           assertCurrent();
           return request(`/api/lecturer/lessons/${lessonId}/close`, "POST", body);
         }, () => openView("sessions", teacherSessions));
@@ -461,9 +481,41 @@
       review: (id,refresh) => { assertCurrent(); return operation("Review attendance", [
         {name:"present",label:"Attendance after lecturer review",type:"select",choices:[{value:"true",label:"Present"},{value:"false",label:"Absent"}]},reason],
         body => { assertCurrent(); return request(`/api/lecturer/captures/${id}/manual`,"POST",{present:body.present === "true",reason:body.reason}); },refresh); },
-      reviewStudent: (lessonId,studentId,refresh) => { assertCurrent(); return operation("Review lesson attendance", [
-        {name:"present",label:"Attendance after lecturer review",type:"select",choices:[{value:"true",label:"Present"},{value:"false",label:"Absent"}]},reason],
-        body => { assertCurrent(); return request(`/api/lecturer/lessons/${lessonId}/attendance/${studentId}/manual`,"POST",{present:body.present === "true",reason:body.reason}); },refresh); },
+      reviewStudent: (lessonId, studentId, refresh, studentInfo, liveInfo) => {
+        assertCurrent();
+        const infoNodes = [];
+        if (studentInfo) {
+          const telemetry = node("div", null, "review-telemetry muted");
+          const email = studentInfo.email || (studentInfo.login_name?.includes("@") ? studentInfo.login_name : "");
+          const nameEmail = email && email !== studentInfo.display_name
+            ? `${studentInfo.display_name} (${email})`
+            : `${studentInfo.display_name}${studentInfo.login_name ? ` (${studentInfo.login_name})` : ""}`;
+          telemetry.append(node("p", nameEmail));
+          const captureStatus = studentInfo.latest_capture_status || liveInfo?.recording?.capture?.status || liveInfo?.capture?.status;
+          const hasSubmitted = (Number(studentInfo.submitted_capture_count) > 0) || Boolean(captureStatus);
+          const activity = hasSubmitted
+            ? `Submitted recording (${captureStatus || (studentInfo.submitted_capture_count ? `${studentInfo.submitted_capture_count} submitted` : "submitted")})`
+            : (liveInfo?.ready || liveInfo?.eligible || liveInfo?.recording)
+              ? "Armed / attempted recording in this session"
+              : "No recording attempt in this session";
+          telemetry.append(node("p", activity));
+          const note = typeof studentInfo.review_reason === "string" ? studentInfo.review_reason.trim() : "";
+          if (note && note !== "--" && note !== "—") {
+            telemetry.append(node("p", `Student note: ${note}`));
+          }
+          infoNodes.push(telemetry);
+        }
+        return operation("Review lesson attendance", [
+          { name: "present", label: "Attendance after lecturer review", type: "select", choices: [{ value: "true", label: "Present" }, { value: "false", label: "Absent" }] },
+          reason
+        ], body => {
+          assertCurrent();
+          return request(`/api/lecturer/lessons/${lessonId}/attendance/${studentId}/manual`, "POST", {
+            present: body.present === "true",
+            reason: body.reason
+          });
+        }, refresh, infoNodes);
+      },
       notify: (text,type="") => { if (valid()) message("global-message",text,type); } };
   }
   async function attendanceView(version, role, lesson) {
@@ -637,6 +689,8 @@
     content.append(table(["Select", "Time", "Action", "Actor", "Reason", "Actions"], rows));
   }
   const sessionDate = new Intl.DateTimeFormat("en-SG", { timeZone: "Asia/Singapore", dateStyle: "medium" });
+  const sessionTime = new Intl.DateTimeFormat("en-SG", { timeZone: "Asia/Singapore", timeStyle: "short" });
+  const distinctTitle = lesson => Boolean(lesson?.title && lesson?.class_name && lesson.title.trim().toLowerCase() !== lesson.class_name.trim().toLowerCase());
   async function teacherSessions(version) {
     const [classesData, lessons] = await Promise.all([request("/api/lecturer/classes"), request("/api/lecturer/lessons")]); if (!current(version)) return;
     const content = $("workspace-content");
@@ -653,16 +707,21 @@
       badge.setAttribute("role", "status");
       reviewCounts.set(lesson.id, badge); setReviewCount(badge, lesson.pending_review_count);
       const open = () => openView("sessions", value => attendanceView(value, "teacher", lesson));
-      const day = sessionDate.format(lesson.created_at * 1000);
+      const hasTime = Number.isFinite(lesson.created_at);
+      const day = hasTime ? sessionDate.format(lesson.created_at * 1000) : "";
+      const clock = hasTime ? sessionTime.format(lesson.created_at * 1000) : "";
       if (lesson.state === "closed") {
         const flags = node("div", null, "session-history-flags");
         flags.append(node("span", "Closed", "status capture-closed"), badge);
-        closed.push({ lesson, row: [day, lesson.title, lesson.class_name, flags, button("View", open)] });
+        const sessionLabel = distinctTitle(lesson) ? lesson.title : (clock || lesson.class_name || "");
+        closed.push({ lesson, row: [day, sessionLabel, lesson.class_name, flags, button("View", open)] });
         continue;
       }
       const card = node("div", null, "class-card");
-      card.append(node("span", "Open", "status capture-open"), node("h3", lesson.title), node("p", `${lesson.class_name} · ${day}`), badge);
-      card.append(button("Attendance sound", open), button("Close session", () => operation(`Close ${lesson.title}`, [reason],
+      const cardTitle = distinctTitle(lesson) ? lesson.title : (lesson.class_name || lesson.title);
+      const cardMeta = distinctTitle(lesson) ? [lesson.class_name, day].filter(Boolean).join(" · ") : [day, clock].filter(Boolean).join(" · ");
+      card.append(node("span", "Open", "status capture-open"), node("h3", cardTitle), node("p", cardMeta), badge);
+      card.append(button("Attendance sound", open), button("Close session", () => operation(`Close ${lesson.class_name || lesson.title}`, [reason],
         body => request(`/api/lecturer/lessons/${lesson.id}/close`, "POST", body), () => openView("sessions", teacherSessions))));
       cards.append(card);
     }
@@ -689,14 +748,22 @@
     if (!classesData.classes.length) panel.append(node("p", "No assigned classes.", "muted"));
     else {
       const form = node("form", null, "form-grid");
-      field(form, "Class", "class_id", "select", classesData.classes.map(item => ({ value: item.id, label: item.name })));
-      field(form, "Session name", "title");
+      const classInput = field(form, "Class", "class_name", "text", undefined, classesData.classes.length === 1 ? classesData.classes[0].name : "");
+      classInput.placeholder = "Type or choose an assigned class";
+      classInput.autocomplete = "off";
+      const listId = `${classInput.id}-list`, datalist = node("datalist");
+      datalist.id = listId;
+      classesData.classes.forEach(item => { const option = node("option"); option.value = item.name; datalist.append(option); });
+      classInput.setAttribute("list", listId);
+      (classInput.parentElement || form).append(datalist);
       const submit = node("button", "Open session", "primary"); submit.type = "submit"; form.append(submit);
       panel.append(form);
       form.addEventListener("submit", event => {
         event.preventDefault();
         busy(form, async () => {
-          await request("/api/lecturer/lessons", "POST", formData(form));
+          const rawName = classInput.value.trim().replace(/\s+/g, " ");
+          const matched = classesData.classes.find(item => item.name.trim().replace(/\s+/g, " ").toLowerCase() === rawName.toLowerCase());
+          await request("/api/lecturer/lessons", "POST", matched ? { class_id: matched.id, class_name: matched.name } : { class_name: rawName });
           if (current(version)) await openView("sessions", teacherSessions);
         });
       });
@@ -709,7 +776,7 @@
       const render = () => {
         const rows = closed.filter(({ lesson }) => !date.value ||
           new Date((lesson.created_at + 28800) * 1000).toISOString().slice(0, 10) === date.value).map(item => item.row);
-        results.replaceChildren(rows.length ? table(["Date", "Session name", "Class", "Status", "Action"], rows)
+        results.replaceChildren(rows.length ? table(["Date", "Session", "Class", "Status", "Action"], rows)
           : empty("No sessions on this date", ""));
       };
       filter.append(button("Clear", () => { date.value = ""; render(); }, "ghost"));
@@ -725,7 +792,7 @@
     if (!data.classes.length) { content.append(empty("No assigned classes", "No classes are assigned yet.")); return; }
     const select = node("select"); select.setAttribute("aria-label", "Select class roster"); data.classes.forEach(item => { const option = node("option", item.name); option.value = item.id; select.append(option); }); const holder = node("div"); holder.style.marginTop = "20px"; content.append(select, holder);
     let rosterVersion = 0;
-    const load = async () => { const token = ++rosterVersion; try { const roster = await request(`/api/lecturer/classes/${select.value}/roster`); if (!current(version) || token !== rosterVersion) return; holder.replaceChildren(roster.students.length ? table(["Account ID", "Student", "Access", "Account"], roster.students.map(user => [user.login_name, user.display_name, user.credential_enrolled ? "Completed" : "Needs setup", user.active ? "Active" : "Inactive"])) : empty("No students enrolled", "Students will appear here once added to the class.")); } catch (error) { message("global-message", error.message, "error"); } };
+    const load = async () => { const token = ++rosterVersion; try { const roster = await request(`/api/lecturer/classes/${select.value}/roster`); if (!current(version) || token !== rosterVersion) return; holder.replaceChildren(roster.students.length ? table(["Account ID", "Student", "Access", "Account"], roster.students.map(user => [user.login_name, user.display_name, user.credential_enrolled ? "Completed" : "Needs setup", user.active ? "Active" : "Inactive"])) : empty("No students enrolled", "Students will appear here once added to the class.")); } catch (error) { if (current(version) && token === rosterVersion) message("global-message", error.message, "error"); } };
     select.addEventListener("change", load); await load();
   }
   async function studentSessions(version) {
@@ -743,7 +810,12 @@
         } catch (error) { if (current(version)) message("global-message", error.message, "error"); }
         finally { join.disabled = false; }
       });
-      card.append(node("span", "Open", "status capture-open"), node("h3", lesson.title), node("p", lesson.class_name), join);
+      const hasTime = Number.isFinite(lesson.created_at);
+      const day = hasTime ? sessionDate.format(lesson.created_at * 1000) : "";
+      const clock = hasTime ? sessionTime.format(lesson.created_at * 1000) : "";
+      const cardTitle = distinctTitle(lesson) ? lesson.title : (lesson.class_name || lesson.title);
+      const cardMeta = distinctTitle(lesson) ? [lesson.class_name, day].filter(Boolean).join(" · ") : ([day, clock].filter(Boolean).join(" · ") || lesson.class_name);
+      card.append(node("span", "Open", "status capture-open"), node("h3", cardTitle), node("p", cardMeta), join);
       cards.append(card);
     }
     if (data.lessons.length) content.append(cards);
@@ -764,15 +836,24 @@
       if (attendance.review_resolved_at != null) cell.textContent = "Reviewed";
       else if (attendance.review_requested_at != null) cell.textContent = "Review requested";
       else if (attendance.can_request_review) {
+        const applyResult = async result => {
+          if (current(version)) {
+            status.hidden = false; status.textContent = "Review requested.";
+            if (cell.isConnected) reviewState(cell, lesson, result.attendance);
+            if (filter.disabled || !cell.isConnected) await loadHistory();
+          }
+        };
         const ask = button("Request review", async () => {
+          if (typeof operation === "function") {
+            operation("Request attendance review", [
+              { name: "reason", label: "Note for lecturer (optional)", type: "textarea" }
+            ], body => request(`/api/lessons/${lesson.id}/attendance/review`, "POST", { reason: body.reason || "" }), applyResult);
+            return;
+          }
           ask.disabled = true;
           try {
             const result = await request(`/api/lessons/${lesson.id}/attendance/review`, "POST", {});
-            if (current(version)) {
-              status.hidden = false; status.textContent = "Review requested.";
-              if (cell.isConnected) reviewState(cell, lesson, result.attendance);
-              if (filter.disabled || !cell.isConnected) await loadHistory();
-            }
+            await applyResult(result);
           } catch (error) { if (current(version)) message("global-message", error.message, "error"); }
           finally { ask.disabled = false; }
         });
@@ -784,7 +865,9 @@
         const review = node("div", null, "attendance-history-review");
         reviewState(review, lesson, attendance);
         const label = labels[attendance.attendance] || "Unchecked";
-        return [lesson.class_name, lesson.title, sessionDate.format(lesson.created_at * 1000),
+        const hasTime = Number.isFinite(lesson.created_at);
+        const sessionLabel = distinctTitle(lesson) ? lesson.title : (hasTime ? sessionTime.format(lesson.created_at * 1000) : (lesson.title || lesson.class_name));
+        return [lesson.class_name, sessionLabel, hasTime ? sessionDate.format(lesson.created_at * 1000) : "",
           node("span", label, `status attendance-state-${attendance.attendance}`), review];
       });
       results.replaceChildren(rows.length ? table(["Class", "Session", "Date", "Attendance", "Review"], rows, "student-history-table") : empty("No attendance records", ""));
@@ -943,6 +1026,17 @@
       const challenge = await request("/api/auth/challenge", "POST", { action: "enrollment", login_name: loginName, invitation_token: invitationToken, public_jwk: jwk });
       const enrollment = await request("/api/enrollment/complete", "POST", { login_name: loginName, password: $("enroll-password").value, invitation_token: invitationToken, public_jwk: jwk, challenge_id: challenge.challenge_id, signature: await sign(challenge, key) });
       await retainCanonicalAlias(key, enrollment.user.login_name);
+      state.candidates.delete(loginName);
+      state.candidates.delete(enrollment.user.login_name);
+      if (loginName !== enrollment.user.login_name) {
+        try {
+          const db = await browserDB();
+          const tx = db.transaction(STORE, "readwrite");
+          tx.objectStore(STORE).delete(`pending:${loginName}`);
+          await new Promise(resolve => { tx.oncomplete = tx.onerror = tx.onabort = resolve; });
+          db.close();
+        } catch {}
+      }
       $("enroll-form").reset(); $("login-name").value = enrollment.user.login_name; keyState(); tabs("login"); message("auth-message", "Access setup completed. Sign in to continue.", "success");
     }, "auth-message");
   });

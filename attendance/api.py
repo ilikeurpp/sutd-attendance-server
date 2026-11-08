@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 from contextlib import asynccontextmanager
 import math
@@ -112,8 +113,9 @@ class EnrolmentInput(ReasonInput):
 
 
 class LessonInput(Input):
-    class_id: str = Field(min_length=1, max_length=64)
-    title: str = Field(min_length=1, max_length=100)
+    class_id: str | None = Field(default=None, min_length=1, max_length=64)
+    class_name: str | None = Field(default=None, min_length=1, max_length=100)
+    title: str | None = Field(default=None, max_length=100)
 
 
 class ReadyInput(Input):
@@ -207,6 +209,14 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
         return checked_principal(request)
 
     def ip(request: Request):
+        if not config.development_http:
+            forwarded = request.headers.get("x-forwarded-for")
+            if forwarded and 0 < len(forwarded) <= 512:
+                candidate = forwarded.rsplit(",", 1)[-1].strip()
+                try:
+                    return str(ipaddress.ip_address(candidate))
+                except ValueError:
+                    pass
         return request.client.host if request.client else "unavailable"
 
     def set_cookie(response, purpose, value, maximum):
@@ -408,7 +418,10 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
 
     @app.post("/api/auth/password-reset/complete")
     def complete_password_reset(data: PasswordResetCompleteInput, request: Request):
-        value = service.password_recovery.complete(context(request), data.request_id, data.code, data.new_password)
+        value = service.password_recovery.complete(
+            context(request), data.request_id, data.code, data.new_password,
+            hash_deadline=getattr(request.state, "hash_deadline", None),
+        )
         response = JSONResponse(value)
         # Recovery never authenticates or changes a registered browser key.
         response.delete_cookie(config.cookie_name("session"), path="/", secure=config.secure_cookies, httponly=True, samesite="strict")
@@ -492,7 +505,7 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
 
     @app.post("/api/lecturer/lessons")
     def create_lesson(data: LessonInput, request: Request):
-        return service.create_lesson(actor(request), data.class_id, data.title)
+        return service.create_lesson(actor(request), data.class_id, data.title, class_name=data.class_name)
 
     @app.get("/api/lecturer/lessons")
     def lecturer_lessons(request: Request):
@@ -574,8 +587,8 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
         return service.student_attendance(actor(request), lesson_id)
 
     @app.post("/api/lessons/{lesson_id}/attendance/review")
-    def request_attendance_review(lesson_id: str, data: Input, request: Request):
-        return service.request_attendance_review(actor(request), lesson_id)
+    def request_attendance_review(lesson_id: str, data: ReasonInput, request: Request):
+        return service.request_attendance_review(actor(request), lesson_id, data.reason)
 
     @app.post("/api/rounds/{round_id}/ready")
     def set_ready(round_id: str, data: ReadyInput, request: Request):

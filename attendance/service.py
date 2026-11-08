@@ -677,12 +677,28 @@ class AuthService:
             raise AppError(404, "not_found", "Lesson was not found")
         return row
 
-    def create_lesson(self, actor, class_id, title):
-        label = checked_text(title, "Lesson title", 100)
+    def create_lesson(self, actor, class_id=None, title=None, *, class_name=None):
+        if not class_id and not (class_name is not None and str(class_name).strip()):
+            raise AppError(422, "invalid_input", "Choose one of your assigned classes")
+        clean_name = checked_text(class_name, "Class name", 100) if (class_name is not None and str(class_name).strip()) else None
+        clean_title = checked_text(title, "Lesson title", 100) if (title is not None and str(title).strip()) else None
         try:
             with self.store.transaction() as db:
                 user = self._authorized(db, actor, {"lecturer", "admin"})
-                self._class(db, class_id, user)
+                if class_id:
+                    class_row = self._class(db, class_id, user)
+                    if clean_name and clean_name.casefold() != class_row["name"].strip().casefold():
+                        raise AppError(422, "invalid_input", "Choose one of your assigned classes")
+                else:
+                    rows = db.execute("SELECT c.*,u.display_name AS lecturer_name FROM classes c JOIN users u ON u.id=c.lecturer_id WHERE LOWER(c.name)=LOWER(?) ORDER BY c.id", (clean_name,)).fetchall()
+                    owned = [r for r in rows if user["role"] == "admin" or r["lecturer_id"] == user["id"]]
+                    if not rows or not owned:
+                        raise AppError(404 if not rows else 403, "not_found" if not rows else "forbidden", "Choose one of your assigned classes")
+                    if len(owned) > 1:
+                        raise AppError(409, "ambiguous_class", "Multiple assigned classes share that name; select the exact class")
+                    class_row = owned[0]
+                    class_id = class_row["id"]
+                label = clean_title if clean_title is not None else class_row["name"]
                 lesson_id = uuid.uuid4().hex
                 db.execute("INSERT INTO lessons VALUES(?,?,?,'open',?,NULL,?)", (lesson_id, class_id, label, self.now(), user["id"]))
                 self._audit(db, user["id"], "open_lesson", lesson_id, "M1 roster lesson opened; audio disabled")
@@ -728,6 +744,12 @@ class AuthService:
                     (lesson_id, lesson["class_id"], lesson_id, lesson_id),
                 )
                 db.execute("UPDATE lessons SET state='closed',closed_at=? WHERE id=?", (self.now(), lesson_id))
+                if callable(getattr(self.capture_runtime, "close_round_in_tx", None)):
+                    for row in db.execute(
+                        "SELECT r.id FROM capture_rounds r JOIN capture_v2_rounds v ON v.round_id=r.id WHERE r.lesson_id=? AND r.state!='closed'",
+                        (lesson_id,)
+                    ).fetchall():
+                        self.capture_runtime.close_round_in_tx(db, row["id"])
                 db.execute("UPDATE capture_rounds SET state='closed' WHERE lesson_id=? AND state!='closed'", (lesson_id,))
                 self._audit(db, user["id"], "close_lesson", lesson_id, reason)
             else:
@@ -873,6 +895,23 @@ class AuthService:
                    (now, '{"reason":"processing_timeout"}', now - 86400))
         db.execute("UPDATE capture_attempts SET wav_bytes=NULL WHERE completed_at IS NOT NULL AND completed_at<?", (now - 3600,))
 
+    def _needs_capture_cleanup(self, db, now=None):
+        now = self.now() if now is None else now
+        return bool(
+            db.execute("SELECT 1 FROM capture_rounds WHERE state='prepared' AND expires_at<=? LIMIT 1", (now,)).fetchone()
+            or db.execute("SELECT 1 FROM capture_result_proofs WHERE expires_at<=? OR consumed_at IS NOT NULL LIMIT 1", (now,)).fetchone()
+            or db.execute("SELECT 1 FROM capture_attempts WHERE status='reserved' AND round_id IN(SELECT id FROM capture_rounds WHERE state='closed' OR upload_deadline<?) LIMIT 1", (now,)).fetchone()
+            or db.execute("SELECT 1 FROM capture_attempts WHERE status IN('queued','processing') AND received_at<? LIMIT 1", (now - 86400,)).fetchone()
+            or db.execute("SELECT 1 FROM capture_attempts WHERE completed_at IS NOT NULL AND completed_at<? AND wav_bytes IS NOT NULL LIMIT 1", (now - 3600,)).fetchone()
+        )
+
+    def _cleanup_if_needed(self):
+        with self.store.connection() as db:
+            if not self._needs_capture_cleanup(db):
+                return
+        with self.store.transaction() as db:
+            self._capture_cleanup(db)
+
     @staticmethod
     def _round_view(row):
         return {name: row[name] for name in ("id", "lesson_id", "state", "created_at", "expires_at", "started_at",
@@ -946,8 +985,8 @@ class AuthService:
 
     def readiness(self, actor, round_id):
         self._capture_enabled()
-        with self.store.transaction() as db:
-            self._capture_cleanup(db)
+        self._cleanup_if_needed()
+        with self.store.connection() as db:
             _, row, lesson = self._teacher_round(db, actor, round_id)
             students = []
             for user in db.execute("SELECT u.* FROM users u JOIN enrolments e ON e.student_id=u.id WHERE e.class_id=? ORDER BY u.login_name LIMIT 200", (lesson["class_id"],)):
@@ -970,8 +1009,8 @@ class AuthService:
 
     def teacher_current_round(self, actor, lesson_id):
         self._capture_enabled()
-        with self.store.transaction() as db:
-            self._capture_cleanup(db)
+        self._cleanup_if_needed()
+        with self.store.connection() as db:
             user = self._authorized(db, actor, {"admin", "lecturer"})
             lesson = self._lesson(db, lesson_id)
             self._class(db, lesson["class_id"], user)
@@ -980,8 +1019,8 @@ class AuthService:
 
     def current_round(self, actor, lesson_id):
         self._capture_enabled()
-        with self.store.transaction() as db:
-            self._capture_cleanup(db)
+        self._cleanup_if_needed()
+        with self.store.connection() as db:
             user = self._authorized(db, actor, {"student"})
             lesson = self._lesson(db, lesson_id)
             if not db.execute("SELECT 1 FROM enrolments WHERE class_id=? AND student_id=?", (lesson["class_id"], user["id"])).fetchone():
@@ -1254,8 +1293,8 @@ class AuthService:
 
     def capture_result(self, actor, capture_id):
         self._capture_enabled()
-        with self.store.transaction() as db:
-            self._capture_cleanup(db)
+        self._cleanup_if_needed()
+        with self.store.connection() as db:
             user = self._authorized(db, actor)
             row = self._attempt(db, capture_id)
             if row["user_id"] != user["id"]:
@@ -1344,7 +1383,7 @@ class AuthService:
             return {"saved": True, "automatic": False, "server_time": self.now()}
 
     @staticmethod
-    def _attendance_summary(student, attempts, manual, lesson, frozen, review):
+    def _attendance_summary(student, attempts, manual, lesson, frozen, review, *, review_reason=None, armed=False):
         submitted = [item for item in attempts if item["received_at"] is not None]
         relevant_attempts = submitted if frozen and submitted else attempts
         latest = relevant_attempts[-1] if relevant_attempts else None
@@ -1365,18 +1404,20 @@ class AuthService:
         elif latest:
             status = "pending" if latest["status"] in {"reserved", "queued", "processing"} else "review_required"
         return {"student_id": student["id"], "login_name": student["login_name"], "display_name": student["display_name"],
-                         "account_active": bool(student["active"]), "attendance": status, "basis": basis,
-                         "decision_at": decided, "manual_reason": manual["reason"] if manual else None,
-                         "latest_capture_status": latest["status"] if latest else None,
-                         "latest_capture_id": latest["id"] if latest else None, "attempt_count": len(attempts),
-                         "submitted_capture_count": len(submitted),
-                         "review_requested_at": review["requested_at"] if review else None,
-                         "review_resolved_at": review["resolved_at"] if review else None,
-                         "can_request_review": lesson["state"] == "closed" and status == "absent" and review is None}
+                "account_active": bool(student["active"]), "attendance": status, "basis": basis,
+                "decision_at": decided, "manual_reason": manual["reason"] if manual else None,
+                "latest_capture_status": latest["status"] if latest else None,
+                "latest_capture_id": latest["id"] if latest else None, "attempt_count": len(attempts),
+                "submitted_capture_count": len(submitted),
+                "review_requested_at": review["requested_at"] if review else None,
+                "review_resolved_at": review["resolved_at"] if review else None,
+                "review_reason": review_reason,
+                "armed_in_lesson": bool(armed or len(attempts) > 0),
+                "can_request_review": lesson["state"] == "closed" and status in {"absent", "review_required"} and review is None}
 
     def lesson_attendance(self, actor, lesson_id):
-        with self.store.transaction() as db:
-            self._capture_cleanup(db)
+        self._cleanup_if_needed()
+        with self.store.connection() as db:
             user = self._authorized(db, actor, {"admin", "lecturer"})
             lesson = self._lesson(db, lesson_id)
             self._class(db, lesson["class_id"], user)
@@ -1386,6 +1427,8 @@ class AuthService:
                 history.setdefault(attempt["user_id"], []).append(attempt)
             decisions = {row["student_id"]: row for row in db.execute("SELECT * FROM attendance_decisions WHERE lesson_id=?", (lesson_id,))}
             reviews = {row["student_id"]: row for row in db.execute("SELECT * FROM attendance_review_requests WHERE lesson_id=?", (lesson_id,))}
+            armed_ids = {row[0] for row in db.execute("SELECT DISTINCT q.user_id FROM capture_readiness q JOIN capture_rounds r ON r.id=q.round_id WHERE r.lesson_id=?", (lesson_id,))}
+            review_notes = {row["actor_id"]: row["reason"] for row in db.execute("SELECT actor_id, reason FROM audit WHERE action='request_attendance_review' AND target_id=? ORDER BY id", (lesson_id,)) if row["actor_id"] and row["reason"] and row["reason"] not in {"--", "Student requested lecturer review of closed-session absence"}}
             if frozen:
                 roster = db.execute("SELECT u.* FROM users u JOIN lesson_attendance_roster m ON u.id=m.student_id "
                                     "WHERE m.lesson_id=? ORDER BY u.login_name", (lesson_id,))
@@ -1398,7 +1441,10 @@ class AuthService:
             students = []
             for student in roster:
                 sid = student["id"]
-                students.append(self._attendance_summary(student, history.get(sid, []), decisions.get(sid), lesson, frozen, reviews.get(sid)))
+                students.append(self._attendance_summary(
+                    student, history.get(sid, []), decisions.get(sid), lesson, frozen, reviews.get(sid),
+                    review_reason=review_notes.get(sid), armed=(sid in armed_ids)
+                ))
             return {"lesson": self._lesson_view(lesson), "students": students,
                     "counts": {name: sum(row["attendance"] == name for row in students) for name in ("present", "absent", "not_submitted", "pending", "review_required")},
                     "roster_scope": "closed_lesson_roster" if frozen else "current_class_roster", "server_time": self.now()}
@@ -1411,17 +1457,21 @@ class AuthService:
         attempts = list(db.execute(_ATTENDANCE_ATTEMPTS + " WHERE r.lesson_id=? AND a.user_id=? ORDER BY a.created_at,a.id", (lesson_id, student_id)))
         manual = db.execute("SELECT * FROM attendance_decisions WHERE lesson_id=? AND student_id=?", (lesson_id, student_id)).fetchone()
         review = db.execute("SELECT * FROM attendance_review_requests WHERE lesson_id=? AND student_id=?", (lesson_id, student_id)).fetchone()
-        return self._attendance_summary(student, attempts, manual, lesson, frozen, review)
+        armed = bool(db.execute("SELECT 1 FROM capture_readiness q JOIN capture_rounds r ON r.id=q.round_id WHERE r.lesson_id=? AND q.user_id=? LIMIT 1", (lesson_id, student_id)).fetchone())
+        note_row = db.execute("SELECT reason FROM audit WHERE action='request_attendance_review' AND target_id=? AND actor_id=? ORDER BY id DESC LIMIT 1", (lesson_id, student_id)).fetchone()
+        review_reason = note_row["reason"] if note_row and note_row["reason"] and note_row["reason"] not in {"--", "Student requested lecturer review of closed-session absence"} else None
+        return self._attendance_summary(student, attempts, manual, lesson, frozen, review, review_reason=review_reason, armed=armed)
 
     def student_attendance(self, actor, lesson_id):
-        with self.store.transaction() as db:
-            self._capture_cleanup(db)
+        self._cleanup_if_needed()
+        with self.store.connection() as db:
             student = self._authorized(db, actor, {"student"})
             lesson = self._lesson(db, lesson_id)
             summary = self._student_attendance(db, student, lesson)
             return {"lesson": self._lesson_view(lesson), "attendance": summary, "server_time": self.now()}
 
-    def request_attendance_review(self, actor, lesson_id):
+    def request_attendance_review(self, actor, lesson_id: str, reason: str = ""):
+        clean_reason = checked_reason(reason)
         with self.store.transaction() as db:
             student = self._authorized(db, actor, {"student"})
             lesson = self._lesson(db, lesson_id)
@@ -1432,8 +1482,9 @@ class AuthService:
                 now = self.now()
                 db.execute("INSERT INTO attendance_review_requests(lesson_id,student_id,requested_at) VALUES(?,?,?)",
                            (lesson_id, student["id"], now))
-                self._audit(db, student["id"], "request_attendance_review", lesson_id, "--")
-                summary.update(review_requested_at=now, can_request_review=False)
+                audit_reason = clean_reason if clean_reason != "--" else "Student requested lecturer review of closed-session absence"
+                self._audit(db, student["id"], "request_attendance_review", lesson_id, audit_reason)
+                summary.update(review_requested_at=now, can_request_review=False, review_reason=None if clean_reason == "--" else clean_reason)
             return {"lesson": self._lesson_view(lesson), "attendance": summary, "server_time": self.now()}
 
     @staticmethod
@@ -1460,10 +1511,10 @@ class AuthService:
             date_clause += " AND l.created_at<?"
             date_values.append(end + 86400)
 
-        with self.store.transaction() as db:
+        self._cleanup_if_needed()
+        with self.store.connection() as db:
             student = self._authorized(db, actor, {"student"})
             student_id = student["id"]
-            self._capture_cleanup(db)
             lessons = list(db.execute(
                 "SELECT l.*,c.name AS class_name,CASE WHEN s.lesson_id IS NULL THEN 0 ELSE 1 END AS frozen "
                 "FROM lessons l JOIN classes c ON c.id=l.class_id "
@@ -1491,11 +1542,19 @@ class AuthService:
                 f"SELECT * FROM attendance_decisions WHERE student_id=? AND lesson_id IN ({bounds})", keys)}
             reviews = {row["lesson_id"]: row for row in db.execute(
                 f"SELECT * FROM attendance_review_requests WHERE student_id=? AND lesson_id IN ({bounds})", keys)}
+            armed_lesson_ids = {row[0] for row in db.execute(
+                f"SELECT DISTINCT r.lesson_id FROM capture_readiness q JOIN capture_rounds r ON r.id=q.round_id WHERE q.user_id=? AND r.lesson_id IN ({bounds})", keys)}
+            review_notes = {row["target_id"]: row["reason"] for row in db.execute(
+                f"SELECT target_id, reason FROM audit WHERE action='request_attendance_review' AND actor_id=? AND target_id IN ({bounds}) ORDER BY id", keys)
+                if row["target_id"] and row["reason"] and row["reason"] not in {"--", "Student requested lecturer review of closed-session absence"}}
             entries = []
             for lesson in visible:
                 lid = lesson["id"]
-                summary = self._attendance_summary(student, history.get(lid, []), decisions.get(lid),
-                                                   lesson, bool(lesson["frozen"]), reviews.get(lid))
+                summary = self._attendance_summary(
+                    student, history.get(lid, []), decisions.get(lid),
+                    lesson, bool(lesson["frozen"]), reviews.get(lid),
+                    review_reason=review_notes.get(lid), armed=(lid in armed_lesson_ids)
+                )
                 entries.append({"lesson": self._lesson_view(lesson), "attendance": summary})
             return {"entries": entries, "truncated": len(lessons) > _ATTENDANCE_HISTORY_LIMIT, "server_time": self.now()}
 

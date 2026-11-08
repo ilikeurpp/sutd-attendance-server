@@ -126,9 +126,11 @@ class PasswordRecovery:
         finally:
             self._slots.release()
 
-    def complete(self, context, request_id, code, new_password):
+    def complete(self, context, request_id, code, new_password, *, hash_deadline=None):
         if not self.available:
             raise AppError(503, "password_reset_unavailable", "Email password recovery is not available yet")
+        if not (isinstance(code, str) and len(code) == 6 and code.isdigit() and code.isascii()):
+            raise AppError(400, "invalid_reset_code", "The reset code was not accepted; request a new code if needed")
         checked_password(new_password)
         service = self.service
         key, now = digest(request_id), service.now()
@@ -147,7 +149,7 @@ class PasswordRecovery:
                     accepted, expected_generation, user_id = True, user["generation"], user["id"]
         if not accepted:
             raise AppError(400, "invalid_reset_code", "The reset code was not accepted; request a new code if needed")
-        password_hash = service.passwords.hash(new_password)
+        password_hash = service.passwords.hash(new_password, deadline=hash_deadline)
         with service.store.transaction() as db:
             row = db.execute("SELECT * FROM password_reset_tokens WHERE token_hash=?", (key,)).fetchone()
             user = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()

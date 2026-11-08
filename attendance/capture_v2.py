@@ -129,6 +129,22 @@ class CaptureV2:
                 self.finish_attempt(db, row["id"], "incomplete", {"status":"incomplete","reason":"upload_expired"})
         db.execute("DELETE FROM cloud_v2_jobs WHERE deadline<?", (now - 3600,))
 
+    def _needs_cleanup(self, db, now=None):
+        now = self.clock() if now is None else now
+        return bool(
+            db.execute("SELECT 1 FROM cloud_v2_jobs j WHERE j.state IN('queued','leased') AND (j.deadline<=? OR (j.kind='playback' AND j.state='queued' AND (j.dispatch_by<=? OR EXISTS(SELECT 1 FROM capture_rounds r WHERE r.id=j.round_id AND r.state='closed')))) LIMIT 1", (now, now)).fetchone()
+            or db.execute("SELECT 1 FROM cloud_v2_jobs WHERE kind='infer' AND state='leased' AND lease_until<=? AND deadline>? LIMIT 1", (now, now)).fetchone()
+            or db.execute("SELECT 1 FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE r.reserved_bytes>0 AND ((r.state IN('recording','uploading','sealing') AND r.upload_deadline<=?) OR (a.completed_at IS NOT NULL AND a.completed_at<=?)) LIMIT 1", (now, now - 3600)).fetchone()
+            or db.execute("SELECT 1 FROM cloud_v2_jobs WHERE deadline<? LIMIT 1", (now - 3600,)).fetchone()
+        )
+
+    def cleanup_if_needed(self):
+        with self.store.connection() as db:
+            if not self._needs_cleanup(db):
+                return
+        with self.store.transaction() as db:
+            self.cleanup(db)
+
     def availability(self, kind="infer"):
         with self.store.connection() as db:
             row = db.execute("SELECT * FROM cloud_v2_devices WHERE id=?", (self.config.capture_v2_device_id,)).fetchone()
@@ -212,27 +228,31 @@ class CaptureV2:
             return {"round":self.public_round(self.round_row(db,rid)),"server_time":self.clock()}
 
     def current(self, actor, lesson_id, teacher=False):
-        with self.store.transaction() as db:
-            self.cleanup(db)
-            user=self.service._authorized(db,actor,{"admin","lecturer"} if teacher else {"student"})
-            lesson=self.service._lesson(db,lesson_id)
-            if teacher:self.service._class(db,lesson["class_id"],user)
-            else: require(db.execute("SELECT 1 FROM enrolments WHERE class_id=? AND student_id=?",(lesson["class_id"],user["id"])).fetchone(),"not_enrolled","Account is not in this class",403)
-            row=db.execute("SELECT r.id FROM capture_rounds r JOIN capture_v2_rounds v ON v.round_id=r.id WHERE r.lesson_id=? ORDER BY r.created_at DESC,r.id DESC LIMIT 1",(lesson_id,)).fetchone()
-            result={"lesson":self.service._lesson_view(lesson),"next_lesson":None,"round":None,"server_time":self.clock()}
-            if lesson["state"]=="closed":
-                # A page left open on historical attendance may follow only an
-                # unambiguous new lesson in this same authorized class.
-                candidates=db.execute("SELECT l.*,c.name AS class_name FROM lessons l JOIN classes c ON c.id=l.class_id WHERE l.class_id=? AND l.state='open' AND l.id!=? ORDER BY l.created_at DESC,l.id DESC LIMIT 2",(lesson["class_id"],lesson_id)).fetchall()
-                if len(candidates)==1:result["next_lesson"]=self.service._lesson_view(candidates[0])
+        self.cleanup_if_needed()
+        with self.store.connection() as db:
+            user = self.service._authorized(db, actor, {"admin", "lecturer"} if teacher else {"student"})
+            lesson = self.service._lesson(db, lesson_id)
+            if teacher:
+                self.service._class(db, lesson["class_id"], user)
+            else:
+                require(db.execute("SELECT 1 FROM enrolments WHERE class_id=? AND student_id=?", (lesson["class_id"], user["id"])).fetchone(), "not_enrolled", "Account is not in this class", 403)
+            row = db.execute("SELECT r.id FROM capture_rounds r JOIN capture_v2_rounds v ON v.round_id=r.id WHERE r.lesson_id=? ORDER BY r.created_at DESC,r.id DESC LIMIT 1", (lesson_id,)).fetchone()
+            result = {"lesson": self.service._lesson_view(lesson), "next_lesson": None, "round": None, "runtime": self.availability(), "server_time": self.clock()}
+            if lesson["state"] == "closed":
+                candidates = db.execute("SELECT l.*,c.name AS class_name FROM lessons l JOIN classes c ON c.id=l.class_id WHERE l.class_id=? AND l.state='open' AND l.id!=? ORDER BY l.created_at DESC,l.id DESC LIMIT 2", (lesson["class_id"], lesson_id)).fetchall()
+                if len(candidates) == 1:
+                    result["next_lesson"] = self.service._lesson_view(candidates[0])
             if row:
-                rid=row[0]; result["round"]=self.public_round(self.round_row(db,rid))
+                rid = row[0]
+                result["round"] = self.public_round(self.round_row(db, rid))
                 if not teacher:
-                    ready=db.execute("SELECT * FROM capture_readiness WHERE round_id=? AND user_id=?",(rid,user["id"])).fetchone()
-                    result["readiness"]=self.service._ready_view(ready,actor)
-                    rec=db.execute("SELECT r.* FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND a.user_id=?",(rid,user["id"])).fetchone()
-                    result["recording"]=self.public_record(db,rec) if rec else None
-            if not teacher:result.setdefault("recording",None);result.setdefault("readiness",{"ready":False,"eligible":False})
+                    ready = db.execute("SELECT * FROM capture_readiness WHERE round_id=? AND user_id=?", (rid, user["id"])).fetchone()
+                    result["readiness"] = self.service._ready_view(ready, actor)
+                    rec = db.execute("SELECT r.* FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND a.user_id=?", (rid, user["id"])).fetchone()
+                    result["recording"] = self.public_record(db, rec) if rec else None
+            if not teacher:
+                result.setdefault("recording", None)
+                result.setdefault("readiness", {"ready": False, "eligible": False})
             return result
 
     def reserve(self, actor, round_id, value):
@@ -278,23 +298,26 @@ class CaptureV2:
             ready=db.execute("SELECT * FROM capture_readiness WHERE round_id=? AND user_id=?",(round_id,actor.user["id"])).fetchone()
             return {"round":self.public_round(row),"readiness":self.service._ready_view(ready,actor),"server_time":self.clock()}
 
-    def readiness(self,actor,round_id):
-        value=self.service.readiness(actor,round_id)
-        with self.store.transaction() as db:
-            self.cleanup(db);row,_=self.teacher(db,actor,round_id)
-            value["round"]=self.public_round(row)
+    def readiness(self, actor, round_id):
+        value = self.service.readiness(actor, round_id)
+        self.cleanup_if_needed()
+        with self.store.connection() as db:
+            row, _ = self.teacher(db, actor, round_id)
+            value["round"] = self.public_round(row)
             for student in value["students"]:
-                rec=db.execute("SELECT r.* FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND a.user_id=?",(round_id,student["id"])).fetchone()
-                student["recording"]=self.public_record(db,rec) if rec else None
-                # Roster polling is a bounded summary, not100 complete ML diagnostics.
-                capture=student.get("capture")
+                rec = db.execute("SELECT r.* FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND a.user_id=?", (round_id, student["id"])).fetchone()
+                student["recording"] = self.public_record(db, rec) if rec else None
+                # Roster polling is a bounded summary, not 100% complete ML diagnostics.
+                capture = student.get("capture")
                 if capture:
-                    capture=dict(capture); result=capture.get("result")
-                    if isinstance(result,dict):
-                        metadata=result.get("metadata") if isinstance(result.get("metadata"),dict) else {}
-                        capture["result"]={"status":result.get("status"),"reason":result.get("reason") or metadata.get("reason"),"min_score_raw":result.get("min_score_raw")}
-                    student["capture"]=capture
-                    if student["recording"]:student["recording"]["capture"]=capture
+                    capture = dict(capture)
+                    result = capture.get("result")
+                    if isinstance(result, dict):
+                        metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
+                        capture["result"] = {"status": result.get("status"), "reason": result.get("reason") or metadata.get("reason"), "min_score_raw": result.get("min_score_raw")}
+                    student["capture"] = capture
+                    if student["recording"]:
+                        student["recording"]["capture"] = capture
             return value
 
     def _start_prepared(self,db,row,lesson):
@@ -338,32 +361,38 @@ class CaptureV2:
             db.execute("UPDATE capture_v2_rounds SET playback_state='queued',playback_version=playback_version+1,playback_job_id=? WHERE round_id=?",(jid,round_id))
             return {"round":self.public_round(self.round_row(db,round_id)),"server_time":now}
 
-    def close(self,actor,round_id,reason):
-        reason=checked_reason(reason)
+    def close_round_in_tx(self, db, round_id):
+        jobs = db.execute("SELECT * FROM cloud_v2_jobs WHERE round_id=? AND state IN('queued','leased')", (round_id,)).fetchall()
+        for job in jobs:
+            if job["kind"] == "infer":
+                self.finish_attempt(db, job["recording_id"], "manual_help", {"status": "error", "reason": "round_cancelled"})
+        db.execute("UPDATE cloud_v2_jobs SET state='failed',payload=NULL,result_json=? WHERE round_id=? AND state IN('queued','leased')", (packed({"status": "error", "reason": "round_cancelled"}), round_id))
+        db.execute("DELETE FROM capture_v2_chunks WHERE recording_id IN (SELECT id FROM capture_attempts WHERE round_id=?)", (round_id,))
+        unsealed = db.execute("SELECT r.id FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND r.state IN('recording','uploading','sealing')", (round_id,)).fetchall()
+        for record in unsealed:
+            db.execute("UPDATE capture_v2_recordings SET state='cancelled',reserved_bytes=0,updated_at=? WHERE id=?", (self.clock(), record["id"]))
+            self.finish_attempt(db, record["id"], "manual_help", {"status": "error", "reason": "round_cancelled"})
+        db.execute("UPDATE capture_v2_recordings SET reserved_bytes=0,updated_at=? WHERE id IN (SELECT id FROM capture_attempts WHERE round_id=?) AND state NOT IN ('recording','uploading','sealing') AND reserved_bytes>0", (self.clock(), round_id))
+        db.execute("UPDATE capture_v2_rounds SET playback_state=CASE WHEN playback_state='completed' THEN playback_state ELSE 'failed' END,playback_version=playback_version+1 WHERE round_id=?", (round_id,))
+
+    def close(self, actor, round_id, reason):
+        reason = checked_reason(reason)
         with self.store.transaction() as db:
-            row,_=self.teacher(db,actor,round_id)
+            row, _ = self.teacher(db, actor, round_id)
             # Cancellation, job fencing and visible results commit together.
             # Do not leave a window for an ACK to verify a cancelled round.
-            if row["state"]!="closed":
-                self.service._audit(db,actor.user["id"],"close_capture_round",round_id,reason)
-                db.execute("UPDATE capture_rounds SET state='closed' WHERE id=?",(round_id,))
-            jobs=db.execute("SELECT * FROM cloud_v2_jobs WHERE round_id=? AND state IN('queued','leased')",(round_id,)).fetchall()
-            for job in jobs:
-                if job["kind"]=="infer":self.finish_attempt(db,job["recording_id"],"manual_help",{"status":"error","reason":"round_cancelled"})
-            db.execute("UPDATE cloud_v2_jobs SET state='failed',payload=NULL,result_json=? WHERE round_id=? AND state IN('queued','leased')",(packed({"status":"error","reason":"round_cancelled"}),round_id))
-            unsealed=db.execute("SELECT r.id FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND r.state IN('recording','uploading','sealing')",(round_id,)).fetchall()
-            for record in unsealed:
-                db.execute("DELETE FROM capture_v2_chunks WHERE recording_id=?",(record["id"],))
-                db.execute("UPDATE capture_v2_recordings SET state='cancelled',reserved_bytes=0 WHERE id=?",(record["id"],))
-                self.finish_attempt(db,record["id"],"manual_help",{"status":"error","reason":"round_cancelled"})
-            db.execute("UPDATE capture_v2_rounds SET playback_state=CASE WHEN playback_state='completed' THEN playback_state ELSE 'failed' END,playback_version=playback_version+1 WHERE round_id=?",(round_id,))
+            if row["state"] != "closed":
+                self.service._audit(db, actor.user["id"], "close_capture_round", round_id, reason)
+                db.execute("UPDATE capture_rounds SET state='closed' WHERE id=?", (round_id,))
+            self.close_round_in_tx(db, round_id)
             self.service._capture_cleanup(db)
-            return {"round":self.public_round(self.round_row(db,round_id)),"server_time":self.clock()}
+            return {"round": self.public_round(self.round_row(db, round_id)), "server_time": self.clock()}
 
-    def get_recording(self,actor,rid):
-        with self.store.transaction() as db:
-            self.cleanup(db);row,_=self.owner(db,actor,rid)
-            return {"recording":self.public_record(db,row),"server_time":self.clock()}
+    def get_recording(self, actor, rid):
+        self.cleanup_if_needed()
+        with self.store.connection() as db:
+            row, _ = self.owner(db, actor, rid)
+            return {"recording": self.public_record(db, row), "server_time": self.clock()}
 
     def upload_guard(self,db,actor,rid):
         self.guard()
@@ -395,6 +424,7 @@ class CaptureV2:
         require(type(count) is int and count>0 and manifest["chunk_size_bytes"]==CHUNK_BYTES and isinstance(hashes,list) and 1<=len(hashes)<=121 and type(manifest["chunk_count"]) is int and manifest["chunk_count"]==len(hashes) and all(isinstance(s,str) and SHA.fullmatch(s) for s in hashes) and isinstance(manifest["pcm_sha256"],str) and SHA.fullmatch(manifest["pcm_sha256"]))
         with self.store.transaction() as db:
             rec,user,round_row=self.upload_guard(db,actor,rid)
+            require(rec["state"] in {"recording", "uploading", "sealing"}, "recording_sealed", "Recording is immutable", 409)
             require(manifest["sample_rate"]==rec["sample_rate"] and count<=rec["sample_rate"]*330 and (count*2+CHUNK_BYTES-1)//CHUNK_BYTES==len(hashes))
             chunks=db.execute("SELECT chunk_index,sha256,length(data) AS n FROM capture_v2_chunks WHERE recording_id=? ORDER BY chunk_index",(rid,)).fetchall()
             require(len(chunks)==len(hashes) and all(c[0]==i and c[1]==hashes[i] and c[2]==min(CHUNK_BYTES,count*2-i*CHUNK_BYTES) for i,c in enumerate(chunks)),"chunks_incomplete","All exact ordered chunks must arrive before sealing",409)
@@ -434,7 +464,7 @@ class CaptureV2:
                 rec,_,round_row=self.upload_guard(db,actor,rid)
                 if rec["signature_hash"]:
                     require(rec["signature_hash"]==signature_hash,"seal_conflict","Different final proof",409);return self.receipt(db,rec,True)
-                require(rec["challenge_expires"]>self.clock(),"seal_expired","Final proof expired",409)
+                require(rec["state"] == "sealing" and rec["challenge_id"] == value.get("challenge_id") and rec["challenge_expires"] > self.clock(), "seal_expired", "Final proof expired", 409)
                 now=self.clock();receipt=token();size=44+manifest["sample_count"]*2; job=uuid.uuid4().hex
                 db.execute("UPDATE capture_v2_recordings SET state='queued',reserved_bytes=?,signature_hash=?,pcm_sha256=?,wav_sha256=?,total_bytes=?,updated_at=? WHERE id=?",(size,signature_hash,pcm_hash.hexdigest(),wav_hash.hexdigest(),size,now,rid))
                 db.execute("UPDATE capture_attempts SET status='queued',sample_rate=?,sample_count=?,pcm_sha256=?,wav_hash=?,signature_hash=?,challenge_id=?,nonce_payload=?,proof_expires_at=?,received_at=?,receipt_token=?,receipt_expires_at=? WHERE id=?",(rec["sample_rate"],manifest["sample_count"],pcm_hash.hexdigest(),wav_hash.hexdigest(),signature_hash,rec["challenge_id"],rec["challenge_payload"],rec["challenge_expires"],now,receipt,now+900,rid))
@@ -454,7 +484,8 @@ class CaptureV2:
 
     def finish_attempt(self,db,rid,status,result):
         db.execute("UPDATE capture_attempts SET status=?,result_json=?,completed_at=? WHERE id=?",(status,packed(result),self.clock(),rid))
-        db.execute("UPDATE capture_v2_recordings SET state='complete',updated_at=? WHERE id=? AND state NOT IN('cancelled','expired')",(self.clock(),rid))
+        db.execute("UPDATE capture_v2_recordings SET state='complete',reserved_bytes=0,updated_at=? WHERE id=? AND state NOT IN('cancelled','expired')",(self.clock(),rid))
+        db.execute("DELETE FROM capture_v2_chunks WHERE recording_id=?",(rid,))
 
     def identity(self,value):
         require(isinstance(value,dict) and value.get("device_id")==self.config.capture_v2_device_id and isinstance(value.get("session_id"),str) and ID.fullmatch(value["session_id"]),"pi_identity","Wrong classroom worker identity",403)

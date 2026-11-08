@@ -151,9 +151,9 @@ class BoundedPasswords:
                 self.active -= 1
                 self.condition.notify()
 
-    def hash(self, password: str) -> str:
+    def hash(self, password: str, *, deadline=None) -> str:
         checked_password(password)
-        with self.slot():
+        with self.slot(deadline=deadline):
             return self.hasher.hash(password)
 
     def verify(self, stored: str, password: str, *, deadline=None) -> bool:
@@ -187,7 +187,7 @@ class RateLimits:
             queue = self.events.get(key)
             if queue is None:
                 if len(self.events) >= 4096:
-                    raise AppError(429, "rate_limited", "Too many requests; retry shortly")
+                    del self.events[next(iter(self.events))]
                 if not record:
                     return
                 queue = self.events.setdefault(key, deque())
@@ -200,7 +200,7 @@ class RateLimits:
         with self.lock:
             self._prune(now)
             if key not in self.events and len(self.events) >= 4096:
-                return
+                del self.events[next(iter(self.events))]
             queue = self.events.setdefault(key, deque())
             if len(queue) < 5:
                 queue.append(now)

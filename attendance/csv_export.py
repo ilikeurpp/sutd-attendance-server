@@ -32,6 +32,8 @@ def _local_parts(value):
 
 def _cell(value):
     text = "" if value is None else str(value)
+    if text == "--":
+        return text
     if text.lstrip().startswith(("=", "+", "-", "@")) or text.startswith(("\t", "\r", "\n")):
         return "'" + text
     return text
@@ -60,6 +62,8 @@ def attendance_csv(report):
 
 def attendance_filename(lesson):
     date, clock = _local_parts(lesson.get("created_at"))
+    class_slug = re.sub(r"[^a-zA-Z0-9]+", "-", str(lesson.get("class_name") or lesson.get("title") or "")).strip("-").lower()[:32]
     identity = re.sub(r"[^a-zA-Z0-9_-]", "", str(lesson.get("id", "")))[:16] or "session"
     stamp = date.replace("-", "") + "-" + clock.replace(":", "") if date else "session"
-    return f"attendance-{stamp}-{identity}.csv"
+    prefix = f"attendance-{class_slug}" if class_slug else "attendance"
+    return f"{prefix}-{stamp}-{identity}.csv"
