@@ -583,8 +583,16 @@ class CaptureV2:
                 if result["status"]=="decoded":
                     score=result.get("min_score_raw");prediction=result.get("predicted_code")
                     require(type(score) in (int,float) and math.isfinite(score) and 0<=score<=1 and isinstance(prediction,str) and re.fullmatch(r"[0-9]{4}",prediction),"pi_decoding","Invalid blind temporal decoding",422)
-                    status="verified" if user["active"] and user["generation"]==attempt["generation"] and prediction==round_row["private_code"] and score>=round_row["cutoff"] else "not_verified"
-                result["backend_decision_rule"]={"raw_score_cutoff":round_row["cutoff"],"exact_code_required":True,"calibrated_probability":False}
+                    within_window=True
+                    if round_row["finished_at"] is not None and attempt["created_at"] is not None and attempt["sample_rate"] and attempt["sample_count"]:
+                        recorded_seconds=attempt["sample_count"]/attempt["sample_rate"]
+                        max_allowed_seconds=max(0.0,round_row["finished_at"]-attempt["created_at"])+self.config.capture_v2_tail_seconds+20.0
+                        if recorded_seconds>max_allowed_seconds:
+                            within_window=False
+                    status="verified" if within_window and user["active"] and user["generation"]==attempt["generation"] and prediction==round_row["private_code"] and score>=round_row["cutoff"] else "not_verified"
+                    result["backend_decision_rule"]={"raw_score_cutoff":round_row["cutoff"],"exact_code_required":True,"calibrated_probability":False,"within_playback_window":within_window}
+                else:
+                    result["backend_decision_rule"]={"raw_score_cutoff":round_row["cutoff"],"exact_code_required":True,"calibrated_probability":False}
                 self.finish_attempt(db,job["recording_id"],status,result)
             db.execute("UPDATE cloud_v2_jobs SET state='completed',payload=NULL,result_json=? WHERE id=?",(encoded,job["id"]))
             return {"received":True,"duplicate":False}

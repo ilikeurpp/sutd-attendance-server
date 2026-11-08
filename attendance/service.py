@@ -696,6 +696,30 @@ class AuthService:
             self._audit(db, admin["id"], "enrol_student" if enrolled else "remove_enrolment", student_id, reason)
             return {"enrolled": enrolled}
 
+    def set_enrolment_bulk(self, actor, class_id, student_ids, reason):
+        clean_reason = checked_reason(reason)
+        if not isinstance(student_ids, list) or not (1 <= len(student_ids) <= 500):
+            raise AppError(422, "invalid_input", "Select at least one student to enroll")
+        unique_ids = []
+        seen = set()
+        for sid in student_ids:
+            if not isinstance(sid, str) or not (1 <= len(sid) <= 64):
+                raise AppError(422, "invalid_student", "Enroll an active student account")
+            if sid not in seen:
+                seen.add(sid)
+                unique_ids.append(sid)
+        with self.store.transaction() as db:
+            admin = self._authorized(db, actor, {"admin"})
+            self._class(db, class_id, admin)
+            for sid in unique_ids:
+                student = self._user(db, sid)
+                if student["role"] != "student" or not student["active"]:
+                    raise AppError(422, "invalid_student", "Enroll an active student account")
+            for sid in unique_ids:
+                db.execute("INSERT OR IGNORE INTO enrolments VALUES(?,?)", (class_id, sid))
+            self._audit(db, admin["id"], "enrol_student", class_id, clean_reason)
+            return {"enrolled": True, "enrolled_count": len(unique_ids)}
+
     def _lesson_view(self, row):
         return {"id": row["id"], "class_id": row["class_id"], "class_name": row["class_name"],
                 "title": row["title"], "state": row["state"], "created_at": row["created_at"],

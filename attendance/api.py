@@ -112,6 +112,10 @@ class EnrolmentInput(ReasonInput):
     student_id: str = Field(min_length=1, max_length=64)
 
 
+class BulkEnrolmentInput(ReasonInput):
+    student_ids: list[str] = Field(min_length=1, max_length=500)
+
+
 class LessonInput(Input):
     class_id: str | None = Field(default=None, min_length=1, max_length=64)
     class_name: str | None = Field(default=None, min_length=1, max_length=100)
@@ -478,6 +482,10 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
     @app.post("/api/admin/classes/{class_id}/enrolments")
     def enrolment(class_id: str, data: EnrolmentInput, request: Request):
         return service.set_enrolment(actor(request), class_id, data.student_id, data.reason)
+
+    @app.post("/api/admin/classes/{class_id}/enrolments/bulk")
+    def bulk_enrolment(class_id: str, data: BulkEnrolmentInput, request: Request):
+        return service.set_enrolment_bulk(actor(request), class_id, data.student_ids, data.reason)
 
     @app.delete("/api/admin/classes/{class_id}/enrolments/{student_id}")
     def remove_enrolment(class_id: str, student_id: str, data: ReasonInput, request: Request):

@@ -626,10 +626,21 @@
       const panel = node("div", null, "panel"); panel.style.marginTop = "24px"; panel.append(node("h3", "Add a student"));
       const form = node("form", null, "form-grid");
       field(form, "Student", "student_id", "select", available.map(user => ({ value: user.id, label: `${user.display_name} (${user.login_name})` })));
-      field(form, reason.label, "reason", "textarea");
+      const reasonField = field(form, reason.label, "reason", "textarea");
       const formActions = node("div", null, "actions full roster-form-actions");
       const submit = node("button", "Add student", "primary"); submit.type = "submit";
-      formActions.append(submit, backBtn);
+      formActions.append(submit);
+      if (available.length > 1) {
+        const addAll = button(`Add all (${available.length})`, () => busy(form, async () => {
+          await request(`/api/admin/classes/${item.id}/enrolments/bulk`, "POST", {
+            student_ids: available.map(user => user.id),
+            reason: reasonField.value || ""
+          });
+          await openView("classes", value => adminRoster(value, item));
+        }), "secondary");
+        formActions.append(addAll);
+      }
+      formActions.append(backBtn);
       form.append(formActions);
       panel.append(form); content.append(panel);
       form.addEventListener("submit", event => { event.preventDefault(); busy(form, async () => { await request(`/api/admin/classes/${item.id}/enrolments`, "POST", formData(form)); await openView("classes", value => adminRoster(value, item)); }); });
