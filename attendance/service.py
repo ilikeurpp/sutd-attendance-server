@@ -650,6 +650,8 @@ class AuthService:
         with self.store.transaction() as db:
             admin = self._authorized(db, actor, {"admin"})
             class_row = self._class(db, class_id, admin)
+            if db.execute("SELECT 1 FROM lessons WHERE class_id=? AND state='open'", (class_id,)).fetchone():
+                raise AppError(409, "lesson_open", "Close the open session for this class before deleting it")
             if self.store.backend == "postgresql":
                 v2_exists = db.execute("SELECT to_regclass('public.capture_v2_rounds')").fetchone()[0] is not None
             else:

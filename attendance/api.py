@@ -472,8 +472,8 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
         return service.assign_lecturer(actor(request), class_id, data.lecturer_id, data.reason)
 
     @app.delete("/api/admin/classes/{class_id}")
-    def delete_class(class_id: str, data: ReasonInput, request: Request):
-        return service.delete_class(actor(request), class_id, data.reason)
+    def delete_class(class_id: str, request: Request, data: ReasonInput | None = None):
+        return service.delete_class(actor(request), class_id, data.reason if data else "")
 
     @app.get("/api/admin/classes/{class_id}/roster")
     def admin_roster(class_id: str, request: Request):

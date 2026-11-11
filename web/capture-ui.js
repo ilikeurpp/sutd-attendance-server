@@ -193,15 +193,15 @@
         async(rate,frames)=>{if(!active() || microphone!==owned)throw new Error("The active account or round changed.");await ctx.request(`/api/rounds/${roundId}/ready`,"POST",{active:true,sample_rate:rate,observed_frames:frames});},
         async(bytes,rate)=>{
           if(!active() || microphone!==owned){new Uint8Array(bytes).fill(0);return;}
-          microphone=null;
+          microphone=null;releaseWakeLock();
           sealed={bytes,roundId,captureId:crypto.randomUUID(),rate,metadata:null,challenge:null,headers:null};
           phase="captured";show();
           ctx.request(`/api/rounds/${roundId}/ready`,"POST",{active:false}).catch(()=>{});
           await sendSealed();
         },
-        error=>{if(active() && microphone===owned){microphone=null;phase="idle";ctx.notify(error.message,"error");stopListening(true);}}
+        error=>{if(active() && microphone===owned){microphone=null;releaseWakeLock();phase="idle";ctx.notify(error.message,"error");stopListening(true);}}
       );
-      microphone=owned;show();try{await owned.start();}catch(error){if(active() && microphone===owned){microphone=null;phase="idle";ctx.notify(error.message,"error");show();}}
+      microphone=owned;show();try{await owned.start();}catch(error){if(active() && microphone===owned){microphone=null;releaseWakeLock();phase="idle";ctx.notify(error.message,"error");show();}}
     }
 
     async function followClosedSession(nextSession) {
@@ -303,7 +303,7 @@
         const capture = live?.capture || (user.latest_capture_status ? { status: user.latest_capture_status } : null);
         const latestCapture = lesson.state === "closed" && user.submitted_capture_count === 0 && capture?.status !== "verified" ? null : capture;
         const recording = latestCapture ? describe(latestCapture) : lesson.state === "closed" ? "—" : live?.ready ? "Ready" : live?.eligible ? "Admitted" : "Waiting";
-        return `${user.student_id}:${user.display_name}:${user.login_name}:${recording}:${user.attendance}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}`;
+        return `${user.student_id}:${user.display_name}:${user.login_name}:${recording}:${user.attendance}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}:${user.submitted_capture_count}:${user.attempt_count}:${user.armed_in_lesson}:${live?.ready}:${live?.eligible}`;
       }).join(";")}`;
       if (signature !== lastRosterSignature && !roster.matches?.(":active")) {
         lastRosterSignature = signature;

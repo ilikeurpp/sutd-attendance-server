@@ -179,7 +179,8 @@
       const processing = settled && (attendance?.attendance === "pending" || ["queued", "processing"].includes(recording?.state));
       const needsReview = settled && attendance?.attendance === "review_required";
       const busyCapture = capturing || ["reserving", "permission", "tail", "freezing", "uploading", "discarding"].includes(phase);
-      back.hidden = busyCapture || pending || typeof ctx.backToSessions !== "function";
+      const roundDead = !round || round.state === "closed" || ["failed", "uncertain"].includes(round.playback?.state);
+      back.hidden = busyCapture || (pending && !roundDead) || typeof ctx.backToSessions !== "function";
       ui.disclosure.hidden = start.hidden;
       showAttendance(ui, attendance);
       const labels = { reserving: "Preparing recording…", permission: "Allow microphone access", recording: "Recording…", tail: "Finishing recording…",
@@ -305,7 +306,7 @@
       } catch (error) {
         if (epoch !== captureEpoch || !active()) { owned.stop(); releaseWakeLock(); return; }
         physicalStop(); if (timeline?.total) { await timeline.cancel().catch(() => {}); local = null; timeline = null; busyAccounts.delete(accountId); }
-        else if (local) { local = await store.update(local.id, { state: "reserving", updatedAt: Date.now() }); }
+        else if (local && local.ownerTab === tabId) { local = await store.update(local.id, { state: "reserving", updatedAt: Date.now() }); }
         if (active()) { phase = "idle"; ctx.notify(`${error.message} The microphone is off. Retry recording setup or ask your lecturer for help.`, "error"); }
       } finally {
         if (mic !== owned || !active() || epoch !== captureEpoch) { owned.stop(); releaseWakeLock(); }
@@ -443,7 +444,7 @@
         const noSubmittedAudio = sessionClosed && user.submitted_capture_count === 0 && capture?.status !== "verified";
         const recordingLabel = noSubmittedAudio ? "—" : live?.ready && playback === "unclaimed" ? "Ready" :
           capture ? description(capture) : live?.eligible ? "Recording" : sessionClosed ? "—" : "Waiting";
-        return `${user.student_id}:${user.display_name}:${user.login_name}:${recordingLabel}:${user.attendance}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}`;
+        return `${user.student_id}:${user.display_name}:${user.login_name}:${recordingLabel}:${user.attendance}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}:${user.submitted_capture_count}:${user.attempt_count}:${user.armed_in_lesson}:${live?.ready}:${live?.eligible}`;
       }).join(";")}`;
       if (signature !== lastRosterSignature && !roster.matches?.(":active")) {
         lastRosterSignature = signature;

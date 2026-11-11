@@ -798,6 +798,7 @@
         event.preventDefault();
         busy(form, async () => {
           const rawName = classInput.value.trim().replace(/\s+/g, " ");
+          if (!rawName) { classInput.value = ""; classInput.reportValidity?.(); return; }
           const matched = classesData.classes.find(item => item.name.trim().replace(/\s+/g, " ").toLowerCase() === rawName.toLowerCase());
           await request("/api/lecturer/lessons", "POST", matched ? { class_id: matched.id, class_name: matched.name } : { class_name: rawName });
           if (current(version)) await openView("sessions", teacherSessions);
@@ -811,7 +812,7 @@
       const date = field(filter, "Filter by date", "session_date", "date"); date.required = false;
       const render = () => {
         const rows = closed.filter(({ lesson }) => !date.value ||
-          new Date((lesson.created_at + 28800) * 1000).toISOString().slice(0, 10) === date.value).map(item => item.row);
+          (Number.isFinite(lesson.created_at) && new Date((lesson.created_at + 28800) * 1000).toISOString().slice(0, 10) === date.value)).map(item => item.row);
         results.replaceChildren(rows.length ? table(["Date", "Session", "Class", "Status", "Action"], rows)
           : empty("No sessions on this date", ""));
       };

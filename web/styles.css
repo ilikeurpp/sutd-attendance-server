@@ -683,7 +683,7 @@ html:has(#workspace:not([hidden])){scrollbar-gutter:stable}
 .liquid-ui #workspace-content>select{max-width:420px}
 .liquid-ui .panel,.liquid-ui .class-card,.liquid-ui .table-wrap,.liquid-ui .empty{max-width:100%;min-width:0}
 .liquid-ui .cards{grid-template-columns:repeat(auto-fit,minmax(380px,1fr))}
-.liquid-ui .class-card-actions{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;margin-top:6px}
+.liquid-ui .class-card-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px}
 .liquid-ui .class-card-actions>button{margin:0;padding:9px 12px;min-height:40px;font-size:12px;white-space:nowrap;flex:0 1 auto}
 .roster-form-actions{justify-content:flex-start;gap:10px;flex-wrap:wrap;margin:2px 0 0}
 .roster-back-actions{justify-content:flex-start;margin-top:20px}
@@ -698,7 +698,7 @@ html:has(#workspace:not([hidden])){scrollbar-gutter:stable}
 
 /* Keep exact testing2.0 non-scrolling outer page + internal [role="tabpanel"] scrolling,
    shifted up into the empty right-hand space so Sign in fits without scrolling */
-@media(min-width:761px){
+@media(min-width:761px) and (min-height:640px){
   .liquid-ui:has(#auth-view:not([hidden])) main{margin-top:-76px;padding-top:0;padding-bottom:20px;pointer-events:none}
   .liquid-ui:has(#auth-view:not([hidden])) .auth-layout{margin:0 2% 0 auto;pointer-events:auto}
   .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100svh - 48px)}

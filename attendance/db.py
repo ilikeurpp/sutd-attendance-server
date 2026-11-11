@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS audit(
  id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id TEXT, action TEXT NOT NULL, target_id TEXT,
  reason TEXT NOT NULL, created_at REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS audit_action_target ON audit(action,target_id);
 CREATE TABLE IF NOT EXISTS audit_deletions(
  event_id BIGINT PRIMARY KEY REFERENCES audit(id), deleted_by TEXT NOT NULL REFERENCES users(id),
  deleted_at REAL NOT NULL

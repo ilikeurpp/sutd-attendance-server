@@ -290,13 +290,15 @@ class CaptureV2:
             old=db.execute("SELECT * FROM capture_readiness WHERE round_id=? AND user_id=?",(round_id,actor.user["id"])).fetchone()
             if row["state"]=="started":require(old and old["eligible"],"not_ready","Only the pre-admitted cohort may record",409)
             require(row["state"]!="closed","round_closed","Round was cancelled",409)
-            until=self.clock()+15 if active else 0
+            now=self.clock();until=now+15 if active else 0
+            if active and (not old or old["observed_frames"]==0):
+                db.execute("UPDATE capture_attempts SET created_at=? WHERE id=?",(now,rec["id"]))
             if old:
                 if active:require(frames>old["observed_frames"],"microphone_stalled","Microphone samples must progress",409)
-                db.execute("UPDATE capture_readiness SET observed_frames=?,ready_until=?,updated_at=? WHERE round_id=? AND user_id=?",(frames if active else 0,until,self.clock(),round_id,actor.user["id"]))
-            else:db.execute("INSERT INTO capture_readiness VALUES(?,?,?,?,?,?,?,0,?)",(round_id,actor.user["id"],actor.browser_id,actor.user["generation"],rec["sample_rate"],frames if active else 0,until,self.clock()))
+                db.execute("UPDATE capture_readiness SET observed_frames=?,ready_until=?,updated_at=? WHERE round_id=? AND user_id=?",(frames if active else 0,until,now,round_id,actor.user["id"]))
+            else:db.execute("INSERT INTO capture_readiness VALUES(?,?,?,?,?,?,?,0,?)",(round_id,actor.user["id"],actor.browser_id,actor.user["generation"],rec["sample_rate"],frames if active else 0,until,now))
             ready=db.execute("SELECT * FROM capture_readiness WHERE round_id=? AND user_id=?",(round_id,actor.user["id"])).fetchone()
-            return {"round":self.public_round(row),"readiness":self.service._ready_view(ready,actor),"server_time":self.clock()}
+            return {"round":self.public_round(row),"readiness":self.service._ready_view(ready,actor),"server_time":now}
 
     def readiness(self, actor, round_id):
         value = self.service.readiness(actor, round_id)
@@ -591,9 +593,9 @@ class CaptureV2:
                         max_allowed_seconds=max(0.0,round_row["finished_at"]-attempt["created_at"])+self.config.capture_v2_tail_seconds+20.0
                         if recorded_seconds>max_allowed_seconds:
                             within_window=False
-                    code_matched=(prediction==round_row["private_code"]) or (isinstance(partial,str) and len(partial)==4 and partial.count("?")==1 and all(p==e for p,e in zip(partial,round_row["private_code"]) if p!="?"))
+                    code_matched=(prediction==round_row["private_code"]) or (isinstance(partial,str) and len(partial)==4 and partial.count("?")<=1 and all(p==e for p,e in zip(partial,round_row["private_code"]) if p!="?"))
                     status="verified" if within_window and user["active"] and user["generation"]==attempt["generation"] and code_matched and score>=round_row["cutoff"] else "not_verified"
-                    result["backend_decision_rule"]={"raw_score_cutoff":round_row["cutoff"],"exact_code_required":True,"calibrated_probability":False,"within_playback_window":within_window}
+                    result["backend_decision_rule"]={"raw_score_cutoff":round_row["cutoff"],"exact_code_required":bool(prediction==round_row["private_code"]),"calibrated_probability":False,"within_playback_window":within_window}
                 else:
                     result["backend_decision_rule"]={"raw_score_cutoff":round_row["cutoff"],"exact_code_required":True,"calibrated_probability":False}
                 self.finish_attempt(db,job["recording_id"],status,result)
