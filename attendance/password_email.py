@@ -30,8 +30,7 @@ class SMTPResetSender:
         message["Subject"] = "Your attendance password reset code"
         message.set_content(f"Your password reset code is: {code}\n\n"
                             "It expires in 10 minutes and can be used once.\n"
-                            "If you did not request this, ignore this email.\n"
-                            "This code does not register or replace a browser.")
+                            "If you did not request this, ignore this email.")
         tls = ssl.create_default_context()
         if config.smtp_mode == "ssl":
             client = smtplib.SMTP_SSL(config.smtp_host, config.smtp_port, timeout=8, context=tls)
