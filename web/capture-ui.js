@@ -93,8 +93,13 @@
     async function acquireWakeLock() {
       try {
         if ("wakeLock" in navigator && !wakeLock) {
-          wakeLock = await navigator.wakeLock.request("screen");
-          wakeLock.addEventListener("release", () => { wakeLock = null; }, { once: true });
+          const lock = await navigator.wakeLock.request("screen");
+          if (!active() || !microphone) {
+            await lock.release().catch(() => {});
+            return;
+          }
+          wakeLock = lock;
+          wakeLock.addEventListener("release", () => { if (wakeLock === lock) wakeLock = null; }, { once: true });
         }
       } catch {}
     }

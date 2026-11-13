@@ -1188,8 +1188,15 @@ class AuthService:
                 raise AppError(409, "round_already_started", "This round has already started; playback cannot be restarted")
             if row["playback_mode"] not in {"browser_development", "pi_alsa"} or row["playback_mode"] != self.config.playback_mode:
                 raise AppError(503, "playback_unavailable", "No playback adapter is enabled; no speaker playback has been claimed")
-            if row["playback_mode"] == "pi_alsa" and (self.hub_player is None or not self.hub_player.availability().get("available")):
-                raise AppError(503, "playback_unavailable", "The Pi speaker adapter is unavailable; this round has not started")
+            if row["playback_mode"] == "pi_alsa":
+                if self.hub_player is None:
+                    raise AppError(503, "playback_unavailable", "The Pi speaker adapter is unavailable; this round has not started")
+                try:
+                    hub_avail = self.hub_player.availability(db=db)
+                except TypeError:
+                    hub_avail = self.hub_player.availability()
+                if not hub_avail.get("available"):
+                    raise AppError(503, "playback_unavailable", "The Pi speaker adapter is unavailable; this round has not started")
             now = self.now()
             eligible = db.execute("SELECT r.user_id FROM capture_readiness r JOIN users u ON u.id=r.user_id JOIN enrolments e ON e.student_id=u.id WHERE r.round_id=? AND r.ready_until>? AND r.generation=u.generation AND u.active=1 AND u.role='student' AND e.class_id=?", (round_id, now, lesson["class_id"])).fetchall()
             if not eligible:

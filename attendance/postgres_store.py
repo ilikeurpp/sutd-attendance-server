@@ -370,8 +370,11 @@ class PostgresStore:
     def _release_raw(self, raw, created_at, poisoned):
         if raw is None:
             return
-        if poisoned or (time.monotonic() - created_at) >= 300.0 or not self._is_idle_clean(raw):
-            if not poisoned and not getattr(raw, "closed", False) and not getattr(raw, "broken", False):
+        if poisoned or (time.monotonic() - created_at) >= 300.0:
+            self._close_quietly(raw)
+            return
+        if not self._is_idle_clean(raw):
+            if not getattr(raw, "closed", False) and not getattr(raw, "broken", False):
                 try:
                     raw.rollback()
                     raw.autocommit = True
@@ -422,8 +425,9 @@ class PostgresStore:
                 raise _database_error(error, self._driver) from None
             try:
                 yield PostgresConnection(raw, self._driver)
-            except BaseException:
-                poisoned = True
+            except BaseException as exc:
+                if type(exc).__name__ != "AppError":
+                    poisoned = True
                 raise
         finally:
             try:
@@ -444,22 +448,25 @@ class PostgresStore:
             raise sqlite3.OperationalError("PostgreSQL writer capacity is busy")
         _THREAD_STATE.in_tx = True
         try:
-            with self.connection() as connection:
-                try:
-                    connection.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-                    connection.execute("SELECT pg_advisory_xact_lock(?)", (WRITER_LOCK_KEY,))
-                except sqlite3.OperationalError:
-                    # Retry once if a pooled socket went stale before work began.
-                    raise
-                try:
-                    yield connection
-                    connection.commit()
-                except BaseException:
+            for attempt in range(2):
+                with self.connection() as connection:
                     try:
-                        connection.rollback()
-                    except Exception:
-                        pass
-                    raise
+                        connection.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+                        connection.execute("SELECT pg_advisory_xact_lock(?)", (WRITER_LOCK_KEY,))
+                    except sqlite3.OperationalError:
+                        if attempt == 0:
+                            continue
+                        raise
+                    try:
+                        yield connection
+                        connection.commit()
+                    except BaseException:
+                        try:
+                            connection.rollback()
+                        except Exception:
+                            pass
+                        raise
+                    return
         finally:
             _THREAD_STATE.in_tx = False
             _WRITER_SLOT.release()

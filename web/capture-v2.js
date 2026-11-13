@@ -122,13 +122,18 @@
       await readAttendance();
       return;
     }
-    let alive = true, round = null, recording = null, local = null, mic = null, timeline = null, phase = "idle", pollBusy = false, actionBusy = false, pollError = false;
+    let alive = true, round = null, recording = null, lastReadiness = null, local = null, mic = null, timeline = null, phase = "idle", pollBusy = false, actionBusy = false, pollError = false;
     let wakeLock = null;
     async function acquireWakeLock() {
       try {
         if ("wakeLock" in navigator && !wakeLock) {
-          wakeLock = await navigator.wakeLock.request("screen");
-          wakeLock.addEventListener("release", () => { wakeLock = null; }, { once: true });
+          const lock = await navigator.wakeLock.request("screen");
+          if (!active() || !mic) {
+            await lock.release().catch(() => {});
+            return;
+          }
+          wakeLock = lock;
+          wakeLock.addEventListener("release", () => { if (wakeLock === lock) wakeLock = null; }, { once: true });
         }
       } catch {}
     }
@@ -165,7 +170,7 @@
         return;
       }
       const capturing = Boolean(mic), pending = Boolean(local && !accepted(recording));
-      const cancelledInPrepared = round?.state === "prepared" && ["cancelled", "expired"].includes(recording?.state);
+      const cancelledInPrepared = round?.state === "prepared" && (["cancelled", "expired"].includes(recording?.state) || (recording?.state === "recording" && !local && !lastReadiness?.ready));
       start.hidden = !round || round.state !== "prepared" || capturing || actionBusy || (pending && local?.state !== "reserving") || accepted(recording) || lesson.state === "closed";
       if (recording && !cancelledInPrepared && (!local || local.id !== recording.id)) start.hidden = true;
       if (local && local.ownerTab !== tabId && !local.manifest && local.state !== "reserving") start.hidden = true;
@@ -270,7 +275,7 @@
       if (!active() || mic || actionBusy || round?.state !== "prepared" || ctx.remaining() < (info.limits?.session_required_at_arm_seconds ?? 600)) return;
       const epoch = ++captureEpoch;
       actionBusy = true; phase = "reserving"; finishFrame = stopFrame = null; lastReady = -1; lastReadyAttempt = -Infinity;
-      const rid = (local && local.roundId === round.id && !local.manifest) ? local.id : E.id(), roundId = round.id;
+      const roundId = round.id;
       const owned = new E.WholeMicrophone((samples, frameStart) => {
         if (!active() || mic !== owned) { owned.stop(); releaseWakeLock(); timeline?.cancel().catch(() => {}); return; }
         const state = timeline.push(samples, frameStart);
@@ -281,9 +286,10 @@
       mic = owned; show();
       try {
         const rate = await owned.prepare(); if (!active() || epoch !== captureEpoch || mic !== owned) { owned.stop(); releaseWakeLock(); return; }
+        const effectiveRid = (local && local.roundId === round.id && !local.manifest && local.sampleRate === rate) ? local.id : E.id();
         acquireWakeLock();
         await store.capacity(rate); if (!active() || epoch !== captureEpoch || mic !== owned) { owned.stop(); releaseWakeLock(); return; }
-        local = { id: rid, accountId, roundId, lessonId: lesson.id, sampleRate: rate, sessionExpiry, ownerTab: tabId,
+        local = { id: effectiveRid, accountId, roundId, lessonId: lesson.id, sampleRate: rate, sessionExpiry, ownerTab: tabId,
           state: "reserving", sampleCount: 0, chunkCount: 0, createdAt: Date.now(), updatedAt: Date.now() };
         let winner = await store.create(local);
         if (!active() || epoch !== captureEpoch || mic !== owned) { owned.stop(); releaseWakeLock(); if (winner.ownerTab === tabId) await store.remove(winner.id); return; }
@@ -366,6 +372,7 @@
         applyRound(data.round);
         if (round !== data.round) return;
         recording = data.recording;
+        lastReadiness = data.readiness || null;
         if (local && recording?.id === local.id && accepted(recording)) { captureEpoch += 1; physicalStop(); uploadAbort?.abort(); await store.remove(local.id); local = null; timeline = null; busyAccounts.delete(accountId); phase = "idle"; actionBusy = false; }
         if (mic && (round?.state === "closed" || (round?.state === "started" && !data.readiness?.eligible) || ["failed", "uncertain"].includes(round?.playback?.state))) await cancelRecording("Round cancelled, playback failed, or recording was not admitted");
         if (!local && round && !accepted(recording) && localCheckedRound !== round.id) await loadLocal();

@@ -12,6 +12,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import create_app
 from .cloud_bridge import PiBridge, RemotePlayer, RemoteRuntime
@@ -64,6 +65,11 @@ def create_cloud_app(config=None, *, bridge_token=None, worker_autostart=True):
     async def database_error(request, exc):
         return JSONResponse({"error": {"code": "database_unavailable", "message": "Account storage is unavailable; retry shortly"}},
                             status_code=503, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Retry-After": "2"})
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request, exc):
+        return JSONResponse({"error": {"code": "route_unavailable", "message": "This route or method is unavailable"}},
+                            status_code=exc.status_code, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     async def worker_body(request):
         headers = request.scope.get("headers", [])
