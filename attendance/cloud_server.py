@@ -5,9 +5,11 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import os
+import sqlite3
 import time
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -36,16 +38,32 @@ def create_cloud_app(config=None, *, bridge_token=None, worker_autostart=True):
 
     @asynccontextmanager
     async def lifespan(app):
-        async with portal.router.lifespan_context(portal):
-            yield
+        try:
+            async with portal.router.lifespan_context(portal):
+                yield
+        finally:
+            if callable(getattr(store, "close", None)):
+                store.close()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.bridge, app.state.portal = bridge, portal
 
     @app.exception_handler(AppError)
     async def controlled(request, exc):
-        return JSONResponse({"error": {"code": exc.code, "message": exc.message}}, status_code=exc.status,
-                            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if exc.status in {429, 503}:
+            headers["Retry-After"] = "2"
+        return JSONResponse({"error": {"code": exc.code, "message": exc.message}}, status_code=exc.status, headers=headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        return JSONResponse({"error": {"code": "invalid_input", "message": "Check the required worker parameters"}},
+                            status_code=422, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    @app.exception_handler(sqlite3.Error)
+    async def database_error(request, exc):
+        return JSONResponse({"error": {"code": "database_unavailable", "message": "Account storage is unavailable; retry shortly"}},
+                            status_code=503, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Retry-After": "2"})
 
     async def worker_body(request):
         headers = request.scope.get("headers", [])
@@ -59,7 +77,7 @@ def create_cloud_app(config=None, *, bridge_token=None, worker_autostart=True):
             raise AppError(403, "pi_native_only", "This endpoint is for the installed Pi worker")
         if not bridge.authorized(request.headers.get("authorization")):
             raise AppError(401, "pi_authentication", "Pi worker authentication failed")
-        if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
             raise AppError(415, "pi_json", "Worker requests require JSON")
         length = request.headers.get("content-length")
         if length is not None and (not length.isdigit() or int(length) > 20480):

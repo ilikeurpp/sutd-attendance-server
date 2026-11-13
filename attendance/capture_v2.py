@@ -89,7 +89,9 @@ class CaptureV2:
     def __init__(self, service):
         self.service, self.config, self.store = service, service.config, service.store
         self.clock = service.now
-        self.seal_slots = threading.BoundedSemaphore(2)
+        self.seal_slots = threading.BoundedSemaphore(4)
+        self._cleanup_lock = threading.Lock()
+        self._last_cleanup_check = -1e18
         with self.store.transaction() as db:
             for statement in SCHEMA.split(";"):
                 if statement.strip():
@@ -112,6 +114,9 @@ class CaptureV2:
 
     def cleanup(self, db):
         now = self.clock()
+        for row in db.execute("SELECT r.id FROM capture_rounds r JOIN capture_v2_rounds v ON v.round_id=r.id WHERE r.state='prepared' AND r.expires_at<=?", (now,)).fetchall():
+            self.close_round_in_tx(db, row["id"])
+        db.execute("UPDATE capture_rounds SET state='closed' WHERE state='prepared' AND expires_at<=?", (now,))
         expired = db.execute("SELECT j.* FROM cloud_v2_jobs j WHERE j.state IN('queued','leased') AND (j.deadline<=? OR (j.kind='playback' AND j.state='queued' AND (j.dispatch_by<=? OR EXISTS(SELECT 1 FROM capture_rounds r WHERE r.id=j.round_id AND r.state='closed'))))", (now, now)).fetchall()
         for job in expired:
             db.execute("UPDATE cloud_v2_jobs SET state='failed',payload=NULL,result_json=? WHERE id=?", (packed({"status":"error","reason":"job_expired"}), job["id"]))
@@ -121,7 +126,7 @@ class CaptureV2:
                 self.finish_attempt(db, job["recording_id"], "manual_help", {"status":"error","reason":"processing_deadline"})
         # Re-lease inference after worker loss. Playback is never re-queued.
         db.execute("UPDATE cloud_v2_jobs SET state='queued',lease_hash=NULL,session_id=NULL WHERE kind='infer' AND state='leased' AND lease_until<=? AND deadline>?", (now, now))
-        rows = db.execute("SELECT r.id,r.state,a.completed_at FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE r.reserved_bytes>0 AND ((r.state IN('recording','uploading','sealing') AND r.upload_deadline<=?) OR (a.completed_at IS NOT NULL AND a.completed_at<=?))", (now, now - 3600)).fetchall()
+        rows = db.execute("SELECT r.id,r.state,a.completed_at FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id JOIN capture_rounds cr ON cr.id=a.round_id WHERE r.reserved_bytes>0 AND ((r.state IN('recording','uploading','sealing') AND (r.upload_deadline<=? OR cr.state='closed')) OR (a.completed_at IS NOT NULL AND a.completed_at<=?))", (now, now - 3600)).fetchall()
         for row in rows:
             db.execute("DELETE FROM capture_v2_chunks WHERE recording_id=?", (row["id"],))
             db.execute("UPDATE capture_v2_recordings SET reserved_bytes=0,state=? WHERE id=?", ("expired" if row["state"] in {"recording","uploading","sealing"} else row["state"], row["id"]))
@@ -131,25 +136,38 @@ class CaptureV2:
 
     def _needs_cleanup(self, db, now=None):
         now = self.clock() if now is None else now
-        return bool(
-            db.execute("SELECT 1 FROM cloud_v2_jobs j WHERE j.state IN('queued','leased') AND (j.deadline<=? OR (j.kind='playback' AND j.state='queued' AND (j.dispatch_by<=? OR EXISTS(SELECT 1 FROM capture_rounds r WHERE r.id=j.round_id AND r.state='closed')))) LIMIT 1", (now, now)).fetchone()
-            or db.execute("SELECT 1 FROM cloud_v2_jobs WHERE kind='infer' AND state='leased' AND lease_until<=? AND deadline>? LIMIT 1", (now, now)).fetchone()
-            or db.execute("SELECT 1 FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE r.reserved_bytes>0 AND ((r.state IN('recording','uploading','sealing') AND r.upload_deadline<=?) OR (a.completed_at IS NOT NULL AND a.completed_at<=?)) LIMIT 1", (now, now - 3600)).fetchone()
-            or db.execute("SELECT 1 FROM cloud_v2_jobs WHERE deadline<? LIMIT 1", (now - 3600,)).fetchone()
-        )
+        return db.execute(
+            "SELECT 1 WHERE "
+            "EXISTS(SELECT 1 FROM capture_rounds r JOIN capture_v2_rounds v ON v.round_id=r.id WHERE r.state='prepared' AND r.expires_at<=?) "
+            "OR EXISTS(SELECT 1 FROM cloud_v2_jobs j WHERE j.state IN('queued','leased') AND (j.deadline<=? OR (j.kind='playback' AND j.state='queued' AND (j.dispatch_by<=? OR EXISTS(SELECT 1 FROM capture_rounds r WHERE r.id=j.round_id AND r.state='closed'))))) "
+            "OR EXISTS(SELECT 1 FROM cloud_v2_jobs WHERE kind='infer' AND state='leased' AND lease_until<=? AND deadline>?) "
+            "OR EXISTS(SELECT 1 FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id JOIN capture_rounds cr ON cr.id=a.round_id WHERE r.reserved_bytes>0 AND ((r.state IN('recording','uploading','sealing') AND (r.upload_deadline<=? OR cr.state='closed')) OR (a.completed_at IS NOT NULL AND a.completed_at<=?))) "
+            "OR EXISTS(SELECT 1 FROM cloud_v2_jobs WHERE deadline<?)",
+            (now, now, now, now, now, now, now - 3600, now - 3600),
+        ).fetchone() is not None
 
     def cleanup_if_needed(self):
+        now = self.clock()
+        with self._cleanup_lock:
+            if 0.0 <= now - self._last_cleanup_check < 0.5:
+                return
+            self._last_cleanup_check = now
         with self.store.connection() as db:
-            if not self._needs_cleanup(db):
+            if not self._needs_cleanup(db, now=now):
                 return
         with self.store.transaction() as db:
             self.cleanup(db)
 
-    def availability(self, kind="infer"):
-        with self.store.connection() as db:
+    def availability(self, kind="infer", db=None):
+        if db is None:
+            with self.store.connection() as conn:
+                row = conn.execute("SELECT * FROM cloud_v2_devices WHERE id=?", (self.config.capture_v2_device_id,)).fetchone()
+        else:
             row = db.execute("SELECT * FROM cloud_v2_devices WHERE id=?", (self.config.capture_v2_device_id,)).fetchone()
-        ready = bool(self.configured and row and row["seen_at"] > self.clock()-20 and row["runtime_ready"] and (kind == "infer" or row["speaker_ready"]))
-        return {"available":ready,"state":"ready" if ready else "pi_disconnected_or_unconfigured",
+        alive = bool(self.configured and row and row["seen_at"] > self.clock() - 20 and row["runtime_ready"])
+        speaker = bool(alive and row["speaker_ready"])
+        ready = alive if kind == "infer" else speaker
+        return {"available":ready,"speaker_available":speaker,"state":"ready" if ready else "pi_disconnected_or_unconfigured",
                 "model_id":self.config.capture_v2_model_id,"rule_id":self.config.capture_v2_rule_id,
                 "physical_playback_confirmed":False}
 
@@ -214,8 +232,14 @@ class CaptureV2:
             user=self.service._authorized(db,actor,{"admin","lecturer"});lesson=self.service._lesson(db,lesson_id)
             self.service._class(db,lesson["class_id"],user)
             require(lesson["state"]=="open","lesson_closed","Open a new lesson first",409)
+            # Close orphaned V1 rounds left open before V2 was enabled so V2 prepare is never wedged.
+            orphan_v1 = db.execute("SELECT r.id FROM capture_rounds r LEFT JOIN capture_v2_rounds v ON v.round_id=r.id WHERE r.lesson_id=? AND r.state!='closed' AND v.round_id IS NULL", (lesson_id,)).fetchall()
+            if orphan_v1:
+                db.execute("UPDATE capture_rounds SET state='closed' WHERE lesson_id=? AND state!='closed' AND id NOT IN(SELECT round_id FROM capture_v2_rounds)", (lesson_id,))
+                self.service._capture_cleanup(db)
             require(not db.execute("SELECT 1 FROM capture_rounds WHERE lesson_id=? AND state!='closed'",(lesson_id,)).fetchone(),"round_already_open","Close the preceding round first",409)
-            require(db.execute("SELECT COUNT(*) FROM capture_rounds").fetchone()[0]<1000,"capture_capacity","Round history capacity reached",503)
+            if db.execute("SELECT COUNT(*) FROM capture_rounds").fetchone()[0]>=10000:
+                raise AppError(503,"capture_capacity","Round history capacity reached")
             code=None
             for _ in range(32):
                 candidate=f"{secrets.randbelow(10000):04d}"
@@ -237,11 +261,13 @@ class CaptureV2:
             else:
                 require(db.execute("SELECT 1 FROM enrolments WHERE class_id=? AND student_id=?", (lesson["class_id"], user["id"])).fetchone(), "not_enrolled", "Account is not in this class", 403)
             row = db.execute("SELECT r.id FROM capture_rounds r JOIN capture_v2_rounds v ON v.round_id=r.id WHERE r.lesson_id=? ORDER BY r.created_at DESC,r.id DESC LIMIT 1", (lesson_id,)).fetchone()
-            result = {"lesson": self.service._lesson_view(lesson), "next_lesson": None, "round": None, "runtime": self.availability(), "server_time": self.clock()}
+            rt = self.availability(db=db)
+            feats = {"audio_capture_enabled": self.service._capture_active(), "automatic_verification_enabled": self.service._capture_active() and rt["available"]}
+            result = {"lesson": self.service._lesson_view(lesson, features=feats), "next_lesson": None, "round": None, "runtime": rt, "server_time": self.clock()}
             if lesson["state"] == "closed":
                 candidates = db.execute("SELECT l.*,c.name AS class_name FROM lessons l JOIN classes c ON c.id=l.class_id WHERE l.class_id=? AND l.state='open' AND l.id!=? ORDER BY l.created_at DESC,l.id DESC LIMIT 2", (lesson["class_id"], lesson_id)).fetchall()
                 if len(candidates) == 1:
-                    result["next_lesson"] = self.service._lesson_view(candidates[0])
+                    result["next_lesson"] = self.service._lesson_view(candidates[0], features=feats)
             if row:
                 rid = row[0]
                 result["round"] = self.public_round(self.round_row(db, rid))
@@ -260,22 +286,36 @@ class CaptureV2:
         require(isinstance(rid,str) and ID.fullmatch(rid) and type(rate) is int and rate in RATES and value.get("max_seconds")==330)
         with self.store.transaction() as db:
             self.cleanup(db); row=self.student(db,actor,round_id);self.service._open_round(row,self.service._lesson(db,row["lesson_id"]))
-            require(row["state"]=="prepared" and row["expires_at"]>self.clock(),"round_not_prepared","Prepare a fresh round first",409)
-            require(actor.expires_at-self.clock()>=600,"session_too_short","Renew this account before a long recording",409)
-            existing=db.execute("SELECT r.* FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND a.user_id=?",(round_id,actor.user["id"])).fetchone()
-            if existing:
-                owned,_=self.owner(db,actor,existing["id"],mutate=True)
-                require(existing["id"]==rid and existing["sample_rate"]==rate,"capture_conflict","One recording is reserved per account and round",409)
-                return {"recording":self.public_record(db,owned),"server_time":self.clock()}
+            now=self.clock()
+            require(row["state"]=="prepared" and row["expires_at"]>now,"round_not_prepared","Prepare a fresh round first",409)
+            require(actor.expires_at-now>=600,"session_too_short","Renew this account before a long recording",409)
+            existing=db.execute("SELECT r.*,a.browser_id,a.generation,a.received_at FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND a.user_id=?",(round_id,actor.user["id"])).fetchone()
             size=44+rate*330*2
-            used=db.execute("SELECT COALESCE(SUM(reserved_bytes),0) FROM capture_v2_recordings").fetchone()[0]
-            used+=db.execute("SELECT COALESCE(SUM(length(wav_bytes)),0) FROM capture_attempts").fetchone()[0]
+            if existing:
+                require(existing["browser_id"]==actor.browser_id and existing["generation"]==actor.user["generation"],"recording_binding","Use the originally enrolled recording browser",403)
+                ready_row=db.execute("SELECT ready_until FROM capture_readiness WHERE round_id=? AND user_id=?",(round_id,actor.user["id"])).fetchone()
+                rearmable=(existing["received_at"] is None and (existing["state"] in {"cancelled","expired"} or (existing["state"]=="recording" and existing["id"]!=rid and (not ready_row or ready_row["ready_until"]<=now))))
+                if rearmable:
+                    db.execute("DELETE FROM capture_result_proofs WHERE attempt_id=?",(existing["id"],))
+                    db.execute("DELETE FROM capture_v2_chunks WHERE recording_id=?",(existing["id"],))
+                    db.execute("DELETE FROM capture_v2_recordings WHERE id=?",(existing["id"],))
+                    db.execute("DELETE FROM capture_attempts WHERE id=?",(existing["id"],))
+                    db.execute("UPDATE capture_readiness SET observed_frames=0,ready_until=0,eligible=0,updated_at=? WHERE round_id=? AND user_id=?",(now,round_id,actor.user["id"]))
+                else:
+                    owned,_=self.owner(db,actor,existing["id"],mutate=True)
+                    require(existing["id"]==rid and existing["sample_rate"]==rate,"capture_conflict","One recording is reserved per account and round",409)
+                    return {"recording":self.public_record(db,owned),"server_time":now}
+            used=db.execute("SELECT COALESCE(SUM(reserved_bytes),0) FROM capture_v2_recordings WHERE reserved_bytes>0").fetchone()[0]
+            used+=db.execute("SELECT COALESCE(SUM(length(wav_bytes)),0) FROM capture_attempts WHERE wav_bytes IS NOT NULL").fetchone()[0]
             require(used+size<=self.config.capture_v2_storage_bytes,"capture_storage_full","Whole-record storage budget cannot admit this recording",503)
             pending=db.execute("SELECT COUNT(*) FROM capture_v2_recordings WHERE state IN('recording','uploading','sealing','queued','processing')").fetchone()[0]
             require(pending<100,"capture_capacity","The complete-record cohort limit is reached",503)
-            now=self.clock();deadline=now+330; upload=min(deadline+self.config.capture_v2_upload_seconds,actor.expires_at)
-            db.execute("INSERT INTO capture_attempts(id,round_id,user_id,browser_id,generation,session_id,status,created_at) VALUES(?,?,?,?,?,?,'reserved',?)",(rid,round_id,actor.user["id"],actor.browser_id,actor.user["generation"],actor.session_id,now))
-            db.execute("INSERT INTO capture_v2_recordings(id,reserved_bytes,state,sample_rate,max_seconds,recording_deadline,upload_deadline,session_expires,updated_at) VALUES(?,?,'recording',?,330,?,?,?,?)",(rid,size,rate,deadline,upload,actor.expires_at,now))
+            deadline=now+330; upload=min(deadline+self.config.capture_v2_upload_seconds,actor.expires_at)
+            try:
+                db.execute("INSERT INTO capture_attempts(id,round_id,user_id,browser_id,generation,session_id,status,created_at) VALUES(?,?,?,?,?,?,'reserved',?)",(rid,round_id,actor.user["id"],actor.browser_id,actor.user["generation"],actor.session_id,now))
+                db.execute("INSERT INTO capture_v2_recordings(id,reserved_bytes,state,sample_rate,max_seconds,recording_deadline,upload_deadline,session_expires,updated_at) VALUES(?,?,'recording',?,330,?,?,?,?)",(rid,size,rate,deadline,upload,actor.expires_at,now))
+            except sqlite3.IntegrityError as exc:
+                raise AppError(409,"capture_conflict","One recording is reserved per account and round") from exc
             rec=db.execute("SELECT * FROM capture_v2_recordings WHERE id=?",(rid,)).fetchone()
             return {"recording":self.public_record(db,rec),"server_time":now}
 
@@ -283,19 +323,23 @@ class CaptureV2:
         self.guard()
         with self.store.transaction() as db:
             row=self.student(db,actor,round_id); rec,_=self.owner(db,actor,value.get("recording_id"),mutate=True)
-            require(rec["round_id"]==round_id and rec["state"]=="recording" and self.clock()<rec["recording_deadline"],"recording_expired","Start a fresh recording round",409)
+            now=self.clock()
+            if row["state"]=="prepared":require(row["expires_at"]>now,"round_not_prepared","Prepare a fresh round first",409)
+            require(rec["round_id"]==round_id and rec["state"]=="recording" and now<rec["recording_deadline"],"recording_expired","Start a fresh recording round",409)
             active=value.get("active");frames=value.get("observed_frames");rate=value.get("sample_rate")
             require(type(active) is bool)
             if active:require(type(frames) is int and 256<=frames<=rec["sample_rate"]*330 and rate==rec["sample_rate"])
             old=db.execute("SELECT * FROM capture_readiness WHERE round_id=? AND user_id=?",(round_id,actor.user["id"])).fetchone()
             if row["state"]=="started":require(old and old["eligible"],"not_ready","Only the pre-admitted cohort may record",409)
             require(row["state"]!="closed","round_closed","Round was cancelled",409)
-            now=self.clock();until=now+15 if active else 0
-            if active and (not old or old["observed_frames"]==0):
-                db.execute("UPDATE capture_attempts SET created_at=? WHERE id=?",(now,rec["id"]))
+            until=now+15 if active else 0
+            if active and row["state"]=="prepared" and (not old or old["observed_frames"]==0):
+                elapsed=frames/rec["sample_rate"]
+                started_at=now if elapsed<=0.5 else max(rec["created_at"],now-elapsed)
+                db.execute("UPDATE capture_attempts SET created_at=? WHERE id=?",(started_at,rec["id"]))
             if old:
-                if active:require(frames>old["observed_frames"],"microphone_stalled","Microphone samples must progress",409)
-                db.execute("UPDATE capture_readiness SET observed_frames=?,ready_until=?,updated_at=? WHERE round_id=? AND user_id=?",(frames if active else 0,until,now,round_id,actor.user["id"]))
+                if active and old["observed_frames"]>0:require(frames>old["observed_frames"],"microphone_stalled","Microphone samples must progress",409)
+                db.execute("UPDATE capture_readiness SET browser_id=?,generation=?,sample_rate=?,observed_frames=?,ready_until=?,updated_at=? WHERE round_id=? AND user_id=?",(actor.browser_id,actor.user["generation"],rec["sample_rate"],frames if active else 0,until,now,round_id,actor.user["id"]))
             else:db.execute("INSERT INTO capture_readiness VALUES(?,?,?,?,?,?,?,0,?)",(round_id,actor.user["id"],actor.browser_id,actor.user["generation"],rec["sample_rate"],frames if active else 0,until,now))
             ready=db.execute("SELECT * FROM capture_readiness WHERE round_id=? AND user_id=?",(round_id,actor.user["id"])).fetchone()
             return {"round":self.public_round(row),"readiness":self.service._ready_view(ready,actor),"server_time":now}
@@ -306,10 +350,14 @@ class CaptureV2:
         with self.store.connection() as db:
             row, _ = self.teacher(db, actor, round_id)
             value["round"] = self.public_round(row)
+            rec_rows = db.execute("SELECT r.*,a.user_id,a.created_at FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=?", (round_id,)).fetchall()
+            chunk_rows = db.execute("SELECT c.recording_id,c.chunk_index,length(c.data) AS n FROM capture_v2_chunks c JOIN capture_attempts a ON a.id=c.recording_id WHERE a.round_id=? ORDER BY c.recording_id,c.chunk_index", (round_id,)).fetchall()
+            chunks_by_rec = {}
+            for c in chunk_rows:
+                chunks_by_rec.setdefault(c["recording_id"], []).append({"index": c["chunk_index"], "bytes": c["n"]})
+            rec_by_user = {r["user_id"]: r for r in rec_rows}
             for student in value["students"]:
-                rec = db.execute("SELECT r.* FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND a.user_id=?", (round_id, student["id"])).fetchone()
-                student["recording"] = self.public_record(db, rec) if rec else None
-                # Roster polling is a bounded summary, not 100% complete ML diagnostics.
+                rec = rec_by_user.get(student["id"])
                 capture = student.get("capture")
                 if capture:
                     capture = dict(capture)
@@ -318,8 +366,17 @@ class CaptureV2:
                         metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
                         capture["result"] = {"status": result.get("status"), "reason": result.get("reason") or metadata.get("reason"), "min_score_raw": result.get("min_score_raw")}
                     student["capture"] = capture
-                    if student["recording"]:
-                        student["recording"]["capture"] = capture
+                if rec:
+                    student["recording"] = {
+                        "id": rec["id"], "round_id": round_id, "state": rec["state"],
+                        "created_at": rec["created_at"], "recording_deadline": rec["recording_deadline"],
+                        "upload_deadline": rec["upload_deadline"], "sample_rate": rec["sample_rate"],
+                        "max_seconds": rec["max_seconds"],
+                        "received_chunks": chunks_by_rec.get(rec["id"], []),
+                        "capture": capture,
+                    }
+                else:
+                    student["recording"] = None
             return value
 
     def _start_prepared(self,db,row,lesson):
@@ -354,7 +411,7 @@ class CaptureV2:
             # hard stop, including dispatch/playback ACK budget and the real tail.
             # Check before rendering or claiming: a rejected late play is inert.
             now=self.clock()
-            cohort=db.execute("SELECT r.recording_deadline,r.state FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id JOIN capture_readiness q ON q.round_id=a.round_id AND q.user_id=a.user_id WHERE a.round_id=? AND q.eligible=1",(round_id,)).fetchall()
+            cohort=db.execute("SELECT r.recording_deadline,r.state FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id JOIN capture_readiness q ON q.round_id=a.round_id AND q.user_id=a.user_id WHERE a.round_id=? AND q.eligible=1 AND r.state!='cancelled'",(round_id,)).fetchall()
             require(cohort and all(rec["state"]=="recording" and rec["recording_deadline"]>now+22+self.config.capture_v2_tail_seconds for rec in cohort),"recording_window_too_short","The admitted recording window cannot contain this broadcast; close the round and prepare a new one",409)
             audio=broadcast(row["private_code"]);jid=uuid.uuid4().hex;now=self.clock()
             require(all(rec["recording_deadline"]>now+22+self.config.capture_v2_tail_seconds for rec in cohort),"recording_window_too_short","The admitted recording window ended while preparing playback; close the round and prepare a new one",409)
@@ -375,7 +432,7 @@ class CaptureV2:
             db.execute("UPDATE capture_v2_recordings SET state='cancelled',reserved_bytes=0,updated_at=? WHERE id=?", (self.clock(), record["id"]))
             self.finish_attempt(db, record["id"], "manual_help", {"status": "error", "reason": "round_cancelled"})
         db.execute("UPDATE capture_v2_recordings SET reserved_bytes=0,updated_at=? WHERE id IN (SELECT id FROM capture_attempts WHERE round_id=?) AND state NOT IN ('recording','uploading','sealing') AND reserved_bytes>0", (self.clock(), round_id))
-        db.execute("UPDATE capture_v2_rounds SET playback_state=CASE WHEN playback_state='completed' THEN playback_state ELSE 'failed' END,playback_version=playback_version+1 WHERE round_id=?", (round_id,))
+        db.execute("UPDATE capture_v2_rounds SET playback_state=CASE WHEN playback_state='completed' THEN playback_state ELSE 'failed' END,playback_version=CASE WHEN playback_state IN ('completed','failed') THEN playback_version ELSE playback_version+1 END WHERE round_id=?", (round_id,))
 
     def close(self, actor, round_id, reason):
         reason = checked_reason(reason)
@@ -461,7 +518,13 @@ class CaptureV2:
             with self.store.connection() as db:
                 for chunk in db.execute("SELECT data FROM capture_v2_chunks WHERE recording_id=? ORDER BY chunk_index",(rid,)):
                     block=bytes(chunk[0]);pcm_hash.update(block);wav_hash.update(block)
-            require(hmac.compare_digest(pcm_hash.hexdigest(),manifest["pcm_sha256"]),"recording_hash_mismatch","Whole recording digest differs from signed manifest",409)
+                if not hmac.compare_digest(pcm_hash.hexdigest(),manifest["pcm_sha256"]):
+                    state_row=db.execute("SELECT r.state AS rec_state,rnd.state AS round_state FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id JOIN capture_rounds rnd ON rnd.id=a.round_id WHERE r.id=?",(rid,)).fetchone()
+                    if state_row and state_row["round_state"]=="closed":
+                        raise AppError(409,"round_closed","This capture round is closed; contact the lecturer")
+                    if state_row and state_row["rec_state"] in {"cancelled","expired"}:
+                        raise AppError(409,"seal_conflict","This recording was cancelled or expired")
+                    raise AppError(409,"recording_hash_mismatch","Whole recording digest differs from signed manifest")
             with self.store.transaction() as db:
                 rec,_,round_row=self.upload_guard(db,actor,rid)
                 if rec["signature_hash"]:
@@ -475,12 +538,16 @@ class CaptureV2:
         finally:self.seal_slots.release()
 
     def cancel(self,actor,rid,reason):
+        self.guard()
         reason=checked_reason(reason)
         with self.store.transaction() as db:
             rec,_=self.owner(db,actor,rid,mutate=True)
-            require(rec["state"] in {"recording","uploading","sealing","cancelled"},"already_received","Accepted recordings cannot be replaced",409)
-            db.execute("DELETE FROM capture_v2_chunks WHERE recording_id=?",(rid,));db.execute("UPDATE capture_v2_recordings SET state='cancelled',reserved_bytes=0 WHERE id=?",(rid,))
-            db.execute("UPDATE capture_readiness SET ready_until=0 WHERE round_id=? AND user_id=?",(rec["round_id"],rec["user_id"]))
+            round_row=self.round_row(db,rec["round_id"])
+            if round_row["state"]=="closed" or rec["state"] in {"cancelled","expired"}:
+                return {"recording":self.public_record(db,rec),"server_time":self.clock()}
+            require(rec["state"] in {"recording","uploading","sealing"},"already_received","Accepted recordings cannot be replaced",409)
+            db.execute("DELETE FROM capture_v2_chunks WHERE recording_id=?",(rid,));db.execute("UPDATE capture_v2_recordings SET state='cancelled',reserved_bytes=0,updated_at=? WHERE id=?",(self.clock(),rid))
+            db.execute("UPDATE capture_readiness SET ready_until=0,observed_frames=0 WHERE round_id=? AND user_id=?",(rec["round_id"],rec["user_id"]))
             self.finish_attempt(db,rid,"manual_help",{"status":"error","reason":"student_cancelled"})
             return {"recording":self.public_record(db,db.execute("SELECT * FROM capture_v2_recordings WHERE id=?",(rid,)).fetchone()),"server_time":self.clock()}
 
@@ -507,7 +574,8 @@ class CaptureV2:
         with self.store.transaction() as db:
             device=db.execute("SELECT * FROM cloud_v2_devices WHERE id=?",(value["device_id"],)).fetchone()
             if not device["runtime_ready"]:return {"job":None,"server_time":self.clock()}
-            job=db.execute("SELECT * FROM cloud_v2_jobs WHERE state='queued' AND deadline>? AND (kind='infer' OR ?=1) ORDER BY CASE WHEN kind='playback' THEN 0 ELSE 1 END,created_at,id LIMIT 1",(self.clock(),device["speaker_ready"])).fetchone()
+            now=self.clock()
+            job=db.execute("SELECT * FROM cloud_v2_jobs WHERE state='queued' AND deadline>? AND (kind='infer' OR (?=1 AND dispatch_by>?)) ORDER BY CASE WHEN kind='playback' THEN 0 ELSE 1 END,created_at,id LIMIT 1",(now,device["speaker_ready"],now)).fetchone()
             if not job:return {"job":None,"server_time":self.clock()}
             lease=token();until=min(job["deadline"],self.clock()+90)
             db.execute("UPDATE cloud_v2_jobs SET state='leased',lease_hash=?,lease_until=?,session_id=? WHERE id=?",(digest(lease),until,value["session_id"],job["id"]))

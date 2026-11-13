@@ -15,6 +15,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import AppConfig
@@ -190,10 +191,23 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
                 capture_runtime.close()
             service.stop_capture_worker()
             service.password_recovery.close()
+            if callable(getattr(service.store, "close", None)):
+                service.store.close()
     app = FastAPI(title="Acoustic attendance", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.service, app.state.store, app.state.config = service, service.store, config
     slots = threading.BoundedSemaphore(150)
-    upload_slots = threading.BoundedSemaphore(8)
+    upload_slots = threading.BoundedSemaphore(12)
+
+    def security_headers(response):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        microphone_enabled = service._capture_active()
+        response.headers["Permissions-Policy"] = ("microphone=(self), camera=()" if microphone_enabled else "microphone=(), camera=()")
+        response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        if config.secure_cookies:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000"
+        return response
 
     def context(request: Request, mutation=False):
         return service.context(request.cookies.get(config.cookie_name("browser")),
@@ -215,8 +229,8 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
     def ip(request: Request):
         if not config.development_http:
             forwarded = request.headers.get("x-forwarded-for")
-            if forwarded and 0 < len(forwarded) <= 512:
-                candidate = forwarded.rsplit(",", 1)[-1].strip()
+            if forwarded:
+                candidate = forwarded[-512:].rsplit(",", 1)[-1].strip()
                 try:
                     return str(ipaddress.ip_address(candidate))
                 except ValueError:
@@ -238,12 +252,12 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request, exc):
-        return error_response(exc.status_code, "route_unavailable", "This route or method is unavailable in M1")
+        return error_response(exc.status_code, "route_unavailable", "This route or method is unavailable")
 
     @app.middleware("http")
     async def request_guard(request: Request, call_next):
         if not slots.acquire(blocking=False):
-            return error_response(503, "service_busy", "The portal is busy; retry shortly")
+            return security_headers(error_response(503, "service_busy", "The portal is busy; retry shortly"))
         upload_slot = False
         try:
             raw_headers = request.scope.get("headers", [])
@@ -265,7 +279,7 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
                                    and request.headers.get("sec-fetch-dest") == "document")
             if request.headers.get("sec-fetch-site") == "cross-site" and not homepage_navigation:
                 raise AppError(403, "cross_site_request", "Cross-site requests are not accepted")
-            if config.capture_v2_enabled and (request.url.path.startswith(("/api/rounds/","/api/lecturer/rounds/")) or re.fullmatch(r"/api/lecturer/lessons/[^/]+/rounds",request.url.path)):
+            if config.capture_v2_enabled and (request.url.path.startswith(("/api/rounds/","/api/lecturer/rounds/")) or re.fullmatch(r"/api/(?:lecturer/)?lessons/[^/]+/rounds?",request.url.path)):
                 raise AppError(409,"capture_version","Use the explicitly configured whole-record capture flow")
             if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
                 request.state.hash_deadline = time.monotonic() + (20 if config.database_url else 40)
@@ -279,11 +293,11 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
                 content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if content_type != ("audio/wav" if raw_capture else "application/octet-stream" if v2_chunk else "application/json"):
                     raise AppError(415, "wav_required" if raw_capture else "json_required", "Use the portal's expected request media format")
-                context(request, mutation=True)
+                ctx = await run_in_threadpool(context, request, True)
                 limit = CAPTURE_MAX_BYTES if raw_capture else 262144 if v2_chunk else 16384
                 if raw_capture or v2_chunk:
                     service._capture_enabled()
-                    request.state.capture_actor = checked_principal(request)
+                    request.state.capture_actor = await run_in_threadpool(checked_principal, request, ctx)
                     if request.state.capture_actor.user["role"] != "student":
                         raise AppError(403, "forbidden", "Only an enrolled student may upload a capture")
                     if not upload_slots.acquire(blocking=False):
@@ -317,15 +331,7 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
             if upload_slot:
                 upload_slots.release()
             slots.release()
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        microphone_enabled = service._capture_active()
-        response.headers["Permissions-Policy"] = ("microphone=(self), camera=()" if microphone_enabled else "microphone=(), camera=()")
-        response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-        if config.secure_cookies:
-            response.headers["Strict-Transport-Security"] = "max-age=31536000"
-        return response
+        return security_headers(response)
 
     @app.get("/health/live")
     def live():
@@ -336,10 +342,11 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
         with service.store.connection() as db:
             if db.execute("SELECT version FROM schema_version").fetchone()[0] != service.store.schema_version:
                 raise AppError(503, "database_unavailable", "Account storage is unavailable")
+            feats = service.features(db=db)
         capture_requested=config.capture_enabled or config.capture_v2_enabled
         value = {"status": "ready", "stage": "M2" if capture_requested else "M1",
                  "readiness_scope": "database_and_model" if capture_requested else "manual_only",
-                 **service.features()}
+                 **feats}
         if capture_requested and not value["automatic_verification_enabled"]:
             value["status"] = "not_ready"
             value["error"] = {"code": "acoustic_unavailable",
@@ -437,7 +444,7 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
 
     @app.post("/api/admin/users")
     def create_user(data: CreateUserInput, request: Request):
-        return service.create_user(actor(request), **data.model_dump())
+        return service.create_user(actor(request), **data.model_dump(), hash_deadline=request.state.hash_deadline)
 
     @app.post("/api/admin/users/{user_id}/invitation")
     def invitation(user_id: str, data: ReasonInput, request: Request):
@@ -453,7 +460,7 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
 
     @app.post("/api/admin/users/{user_id}/password-reset")
     def password_reset(user_id: str, data: ResetPasswordInput, request: Request):
-        return service.reset_password(actor(request), user_id, data.password, data.reason)
+        return service.reset_password(actor(request), user_id, data.password, data.reason, hash_deadline=request.state.hash_deadline)
 
     @app.post("/api/admin/users/{user_id}/active")
     def active(user_id: str, data: ActiveInput, request: Request):

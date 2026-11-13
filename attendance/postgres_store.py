@@ -6,17 +6,23 @@ lock provides the same serialized read/check/write boundary as BEGIN IMMEDIATE.
 """
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 import re
 import sqlite3
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 
 
 WRITER_LOCK_KEY = 0x5355544441545434
 SCHEMA_VERSION = 5
 _CONNECTION_SLOTS = threading.BoundedSemaphore(12)
+_READER_SLOTS = threading.BoundedSemaphore(10)
 _WRITER_SLOT = threading.Lock()
+_POOLS_LOCK = threading.Lock()
+_POOLS: dict[tuple[str, str], dict] = {}
+_THREAD_STATE = threading.local()
 
 
 def _segments(sql: str):
@@ -302,49 +308,169 @@ class PostgresStore:
         except ImportError:
             raise RuntimeError("PostgreSQL driver is not installed") from None
         self._driver = psycopg
+        self._pool_key = (self._dsn, self._sslmode)
+        with _POOLS_LOCK:
+            self._pool_state = _POOLS.setdefault(
+                self._pool_key,
+                {"lock": threading.Lock(), "idle": deque()},
+            )
         self._initialize()
+
+    def _connect(self):
+        return self._driver.connect(
+            self._dsn, autocommit=True, connect_timeout=5,
+            sslmode=self._sslmode, application_name="sutd-attendance",
+            prepare_threshold=None,
+            options="-c search_path=public -c lock_timeout=5000 -c statement_timeout=15000 -c idle_in_transaction_session_timeout=30000",
+        )
+
+    def _close_quietly(self, raw):
+        if raw is not None:
+            try:
+                raw.close()
+            except Exception:
+                pass
+
+    def _is_idle_clean(self, raw):
+        try:
+            if getattr(raw, "closed", False) or getattr(raw, "broken", False):
+                return False
+            pq = getattr(self._driver, "pq", None)
+            idle_val = getattr(getattr(pq, "TransactionStatus", None), "IDLE", 0)
+            info = getattr(raw, "info", None)
+            if info is not None and getattr(info, "transaction_status", idle_val) != idle_val:
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _acquire_raw(self):
+        pool = self._pool_state
+        now = time.monotonic()
+        while True:
+            entry = None
+            with pool["lock"]:
+                if pool["idle"]:
+                    entry = pool["idle"].pop()
+            if entry is None:
+                break
+            raw, created_at, last_used = entry
+            if not self._is_idle_clean(raw) or (now - created_at) >= 300.0 or (now - last_used) >= 60.0:
+                self._close_quietly(raw)
+                continue
+            if (now - last_used) >= 2.0:
+                try:
+                    raw.execute("SELECT 1")
+                except Exception:
+                    self._close_quietly(raw)
+                    continue
+            return raw, created_at, True
+        return self._connect(), now, False
+
+    def _release_raw(self, raw, created_at, poisoned):
+        if raw is None:
+            return
+        if poisoned or (time.monotonic() - created_at) >= 300.0 or not self._is_idle_clean(raw):
+            if not poisoned and not getattr(raw, "closed", False) and not getattr(raw, "broken", False):
+                try:
+                    raw.rollback()
+                    raw.autocommit = True
+                except Exception:
+                    self._close_quietly(raw)
+                    return
+            else:
+                self._close_quietly(raw)
+                return
+            if not self._is_idle_clean(raw):
+                self._close_quietly(raw)
+                return
+        try:
+            raw.autocommit = True
+        except Exception:
+            self._close_quietly(raw)
+            return
+        pool = self._pool_state
+        evicted = None
+        with pool["lock"]:
+            if len(pool["idle"]) >= 6:
+                evicted = pool["idle"].popleft()[0]
+            pool["idle"].append((raw, created_at, time.monotonic()))
+        if evicted is not None:
+            self._close_quietly(evicted)
 
     @contextmanager
     def connection(self):
-        if not _CONNECTION_SLOTS.acquire(timeout=5):
-            raise sqlite3.OperationalError("PostgreSQL connection capacity is busy")
+        is_writer = bool(getattr(_THREAD_STATE, "in_tx", False))
+        if not is_writer:
+            if not _READER_SLOTS.acquire(timeout=5):
+                raise sqlite3.OperationalError("PostgreSQL connection capacity is busy")
+        try:
+            if not _CONNECTION_SLOTS.acquire(timeout=5):
+                raise sqlite3.OperationalError("PostgreSQL connection capacity is busy")
+        except BaseException:
+            if not is_writer:
+                _READER_SLOTS.release()
+            raise
         raw = None
+        created_at = time.monotonic()
+        poisoned = False
         try:
             try:
-                raw = self._driver.connect(
-                    self._dsn, autocommit=True, connect_timeout=5,
-                    sslmode=self._sslmode, application_name="sutd-attendance",
-                    options="-c search_path=public -c lock_timeout=5000 -c statement_timeout=15000 -c idle_in_transaction_session_timeout=30000",
-                )
+                raw, created_at, _ = self._acquire_raw()
             except self._driver.Error as error:
+                poisoned = True
                 raise _database_error(error, self._driver) from None
-            yield PostgresConnection(raw, self._driver)
+            try:
+                yield PostgresConnection(raw, self._driver)
+            except BaseException:
+                poisoned = True
+                raise
         finally:
             try:
-                if raw is not None:
-                    raw.close()
+                self._release_raw(raw, created_at, poisoned)
             finally:
                 _CONNECTION_SLOTS.release()
+                if not is_writer:
+                    _READER_SLOTS.release()
 
     @contextmanager
     def transaction(self):
+        if getattr(_THREAD_STATE, "in_tx", False):
+            raise sqlite3.ProgrammingError("Nested PostgreSQL transactions are unsupported")
         # Queue same-process writers before consuming a connection. Otherwise
         # advisory-lock waiters can exhaust the pool while the active service
         # transaction needs an independent readiness read connection.
         if not _WRITER_SLOT.acquire(timeout=5):
             raise sqlite3.OperationalError("PostgreSQL writer capacity is busy")
+        _THREAD_STATE.in_tx = True
         try:
             with self.connection() as connection:
-                connection.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
                 try:
+                    connection.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
                     connection.execute("SELECT pg_advisory_xact_lock(?)", (WRITER_LOCK_KEY,))
+                except sqlite3.OperationalError:
+                    # Retry once if a pooled socket went stale before work began.
+                    raise
+                try:
                     yield connection
                     connection.commit()
                 except BaseException:
-                    connection.rollback()
+                    try:
+                        connection.rollback()
+                    except Exception:
+                        pass
                     raise
         finally:
+            _THREAD_STATE.in_tx = False
             _WRITER_SLOT.release()
+
+    def close(self):
+        pool = self._pool_state
+        with pool["lock"]:
+            items = list(pool["idle"])
+            pool["idle"].clear()
+        for raw, _, _ in items:
+            self._close_quietly(raw)
 
     def _initialize(self):
         # Lazy import avoids a cycle when db.Store chooses this implementation.

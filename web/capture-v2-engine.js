@@ -83,6 +83,14 @@
       try { const tx = db.transaction("chunks", "readonly"), req = tx.objectStore("chunks").get([recordingId, index]); return await transactionDone(tx, () => req.result || null); }
       finally { db.close(); }
     }
+    async allChunks(recordingId) {
+      const db = await this.open();
+      try {
+        const tx = db.transaction("chunks", "readonly");
+        const req = tx.objectStore("chunks").getAll(IDBKeyRange.bound([recordingId, 0], [recordingId, Number.MAX_SAFE_INTEGER]));
+        return await transactionDone(tx, () => (req.result || []).sort((a, b) => a.index - b.index));
+      } finally { db.close(); }
+    }
     async remove(recordingId) {
       const db = await this.open();
       try {
@@ -114,9 +122,12 @@
       this.accepting = true; this.cancelled = false; this.error = null;
     }
     emit(bytes) {
+      if (this.pendingBytes + bytes.byteLength > MAX_QUEUED_BYTES) {
+        bytes.fill(0);
+        throw new Error("Recording storage could not keep up. No audio was silently dropped; ask your lecturer for another round.");
+      }
       const index = this.chunkCount++;
       this.pendingBytes += bytes.byteLength;
-      if (this.pendingBytes > MAX_QUEUED_BYTES) throw new Error("Recording storage could not keep up. No audio was silently dropped; ask your lecturer for another round.");
       this.chain = this.chain.then(async () => {
         try {
           if (this.cancelled || this.error) return;
@@ -125,7 +136,7 @@
           await this.store.putChunk(this.record.id, index, bytes, digest);
           this.hashes[index] = digest;
         } finally { this.pendingBytes -= bytes.byteLength; bytes.fill(0); }
-      }).catch(error => { if (!this.error && !this.cancelled) { this.error = error; this.accepting = false; this.onFault(error); } });
+      }).catch(error => { if (!this.error && !this.cancelled) { this.error = error; const notify = this.accepting; this.accepting = false; if (notify) this.onFault(error); } });
     }
     push(samples, frameStart) {
       if (!this.accepting || this.cancelled) return { total: this.total, hardLimit: this.total >= this.rate * MAX_SECONDS };
@@ -150,8 +161,10 @@
     async finish(reason, normalTail) {
       if (this.cancelled) throw new Error("Recording was cancelled.");
       this.accepting = false;
-      if (this.used) { const bytes = this.buffer.slice(0, this.used); this.buffer.fill(0); this.used = 0; this.emit(bytes); }
       await this.chain;
+      if (this.error) throw this.error;
+      if (this.cancelled) throw new Error("Recording was cancelled.");
+      if (this.used) { const bytes = this.buffer.slice(0, this.used); this.buffer.fill(0); this.used = 0; this.emit(bytes); await this.chain; }
       if (this.error) throw this.error;
       if (this.cancelled || !this.total) throw new Error("No complete microphone recording is available.");
       // WebCrypto is deliberately used instead of a custom streaming hash. Only
@@ -159,9 +172,10 @@
       let whole = new Uint8Array(this.total * 2);
       try {
         let offset = 0;
+        const retained = typeof this.store.allChunks === "function" ? await this.store.allChunks(this.record.id) : null;
         for (let index = 0; index < this.chunkCount; index++) {
           if (this.cancelled) throw new Error("Recording was cancelled.");
-          const chunk = await this.store.chunk(this.record.id, index);
+          const chunk = retained ? (retained[index]?.index === index ? retained[index] : retained.find(c => c.index === index)) : await this.store.chunk(this.record.id, index);
           if (!chunk || chunk.sha256 !== this.hashes[index] || !chunk.bytes.byteLength || chunk.bytes.byteLength > CHUNK_BYTES || chunk.bytes.byteLength % 2 || (index < this.chunkCount - 1 && chunk.bytes.byteLength !== CHUNK_BYTES)) throw new Error("A retained audio chunk is missing or changed.");
           try {
             if (await hash(chunk.bytes) !== this.hashes[index]) throw new Error("A retained audio chunk changed before sealing.");
@@ -178,11 +192,12 @@
           stopReason: reason, normalTail: Boolean(normalTail), updatedAt: Date.now() });
         if (!record) throw new Error("The local recording was discarded before sealing.");
         return record;
-      } finally { whole.fill(0); whole = null; this.buffer.fill(0); }
+      } finally { whole?.fill(0); whole = null; this.buffer.fill(0); }
     }
     async cancel() {
       this.cancelled = true; this.accepting = false; this.buffer.fill(0);
       await this.chain.catch(() => {});
+      await this.freezePromise?.catch(() => {});
       await this.store.remove(this.record.id);
     }
   }
@@ -202,6 +217,8 @@
         this.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: false });
         if (this.cancelled) { this.stop(); return; }
         await this.context.audioWorklet.addModule("/capture-worklet.js");
+        if (this.cancelled) { this.stop(); return; }
+        if (this.context.state !== "running") await this.context.resume();
         if (this.cancelled) { this.stop(); return; }
         this.node = new AudioWorkletNode(this.context, "attendance-microphone", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
         this.source = this.context.createMediaStreamSource(this.stream);
@@ -245,12 +262,30 @@
       if (!this.ctx.current() || this.ctx.account()?.id !== this.record.accountId) throw new Error("The recording account or page changed. Sending stopped.");
       if (this.ctx.remaining() <= 0 || this.ctx.sessionExpiresAt() !== this.record.sessionExpiry) throw new Error("The original recording session ended. Sending stopped.");
     }
+    async requestWithRetry(path, method, body, options = {}) {
+      for (let attempt = 0; ; attempt++) {
+        this.check();
+        try {
+          return await this.ctx.request(path, method, body, options);
+        } catch (error) {
+          this.check();
+          const transient = error?.status === 503 || error?.status === 429 || error?.status === 502 || error?.status === 504;
+          if (!transient || attempt >= 5 || error?.name === "AbortError") throw error;
+          const retryMs = Number.isFinite(error.retryAfterSeconds) ? error.retryAfterSeconds * 1000 : 0;
+          const delayMs = Math.min(4500, Math.max(retryMs, 500 * Math.pow(1.6, attempt)) + Math.random() * 450);
+          await new Promise(resolve => setTimeout(resolve, delayMs));
+        }
+      }
+    }
     async run(round) {
       this.check();
       if (round?.id !== this.record.roundId || round.playback?.state !== "completed" || !Number.isFinite(round.playback.finished_at)) throw new Error("Wait for confirmed Pi playback completion before sending any audio.");
       const rid = this.record.id, manifest = this.record.manifest;
       if (!manifest || !RATES.includes(manifest.sample_rate) || manifest.sample_rate !== this.record.sampleRate || !Number.isSafeInteger(manifest.sample_count) || manifest.sample_count < 1 || manifest.sample_count > manifest.sample_rate * MAX_SECONDS || manifest.chunk_size_bytes !== CHUNK_BYTES || !Array.isArray(manifest.chunk_sha256) || manifest.chunk_count !== manifest.chunk_sha256.length || manifest.chunk_count !== Math.ceil(manifest.sample_count * 2 / CHUNK_BYTES) || !/^[a-f0-9]{64}$/.test(manifest.pcm_sha256) || manifest.chunk_sha256.some(value => !/^[a-f0-9]{64}$/.test(value))) throw new Error("The retained recording has no valid immutable manifest.");
-      const status = await this.ctx.request(`/api/v2/recordings/${rid}`); this.check();
+      const status = await this.requestWithRetry(`/api/v2/recordings/${rid}`); this.check();
+      const statusFetchedAt = performance.now();
+      const baseServerNow = Number.isFinite(status.server_time) ? status.server_time : Date.now() / 1000;
+      const liveServerNow = () => baseServerNow + (performance.now() - statusFetchedAt) / 1000;
       let remote = status.recording;
       if (remote?.id !== rid || remote.round_id !== this.record.roundId) throw new Error("The server returned a different recording.");
       if (["queued", "processing", "complete"].includes(remote.state)) return { recording: remote, reconciled: true };
@@ -272,7 +307,7 @@
           const expected = Math.min(CHUNK_BYTES, manifest.sample_count * 2 - index * CHUNK_BYTES);
           if (chunk.bytes.byteLength !== expected || await hash(chunk.bytes) !== manifest.chunk_sha256[index]) throw new Error("A retained recording chunk changed. Sending stopped.");
           this.check();
-          const acknowledgement = await this.ctx.request(`/api/v2/recordings/${rid}/chunks/${index}`, "PUT", chunk.bytes,
+          const acknowledgement = await this.requestWithRetry(`/api/v2/recordings/${rid}/chunks/${index}`, "PUT", chunk.bytes,
             { raw: true, contentType: "application/octet-stream", headers: { "X-Chunk-SHA256": manifest.chunk_sha256[index] }, timeoutMs: 15000 });
           this.check();
           if (acknowledgement.index !== index || acknowledgement.bytes !== expected) throw new Error("The server did not acknowledge the exact audio chunk.");
@@ -282,21 +317,30 @@
       this.check(); this.onProgress(sent, manifest.sample_count * 2, "Signing the immutable recording manifest");
       let saved = await this.store.get(rid); this.check();
       if (!saved) throw new Error("The local recording was discarded.");
-      const serverNow = Number.isFinite(status.server_time) ? status.server_time : Date.now()/1000;
-      if (!saved.challenge || saved.challenge.expires_at <= serverNow) {
-        const challenge = await this.ctx.request(`/api/v2/recordings/${rid}/seal-challenge`, "POST", manifest); this.check();
-        saved = await this.store.update(rid, { challenge, signature: null, updatedAt: Date.now() }); this.check();
+      for (let sealAttempt = 0; sealAttempt < 2; sealAttempt++) {
+        if (!saved.challenge || saved.challenge.expires_at <= liveServerNow() + 5) {
+          const challenge = await this.requestWithRetry(`/api/v2/recordings/${rid}/seal-challenge`, "POST", manifest); this.check();
+          saved = await this.store.update(rid, { challenge, signature: null, updatedAt: Date.now() }); this.check();
+        }
+        if (!saved) throw new Error("The local recording was discarded.");
+        if (!saved.signature) {
+          const signature = await this.ctx.sign(saved.challenge); this.check();
+          saved = await this.store.update(rid, { signature, updatedAt: Date.now() }); this.check();
+        }
+        if (!saved) throw new Error("The local recording was discarded.");
+        try {
+          const result = await this.requestWithRetry(`/api/v2/recordings/${rid}/seal`, "POST", { challenge_id: saved.challenge.challenge_id, signature: saved.signature });
+          this.check();
+          if (result.recording?.id !== rid || !["queued", "processing", "complete"].includes(result.recording.state)) throw new Error("The server did not confirm the complete recording.");
+          return result;
+        } catch (error) {
+          if (sealAttempt === 0 && error?.code === "seal_expired") {
+            saved = await this.store.update(rid, { challenge: null, signature: null, updatedAt: Date.now() }); this.check();
+            continue;
+          }
+          throw error;
+        }
       }
-      if (!saved) throw new Error("The local recording was discarded.");
-      if (!saved.signature) {
-        const signature = await this.ctx.sign(saved.challenge); this.check();
-        saved = await this.store.update(rid, { signature, updatedAt: Date.now() }); this.check();
-      }
-      if (!saved) throw new Error("The local recording was discarded.");
-      const result = await this.ctx.request(`/api/v2/recordings/${rid}/seal`, "POST", { challenge_id: saved.challenge.challenge_id, signature: saved.signature });
-      this.check();
-      if (result.recording?.id !== rid || !["queued", "processing", "complete"].includes(result.recording.state)) throw new Error("The server did not confirm the complete recording.");
-      return result;
     }
   }
 

@@ -201,3 +201,6 @@ class Store:
             except BaseException:
                 connection.rollback()
                 raise
+
+    def close(self):
+        return None

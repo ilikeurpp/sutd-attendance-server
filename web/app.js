@@ -140,12 +140,17 @@
     state.expires = 0;
     state.nav = null;
     $("workspace").hidden = true;
-    $("workspace-content").replaceChildren();
+    const workspaceContent = $("workspace-content");
+    if (workspaceContent) {
+      workspaceContent.inert = false;
+      workspaceContent.replaceChildren();
+    }
     $("role-navigation").replaceChildren();
     $("auth-view").hidden = false;
     $("renew-dialog").close();
     $("password-reset-dialog")?.close();
     window.AttendanceDraftTabs?.cancel();
+    window.AttendanceDraftViews?.cancel();
     document.querySelectorAll("dialog.operation-dialog").forEach(el => { el.close(); el.remove(); });
     $("login-password").value = "";
     $("renew-password").value = "";
@@ -192,6 +197,9 @@
         const error = new Error(data.error?.message || "This action could not be completed.");
         error.code = data.error?.code;
         error.status = response.status;
+        const retryHeader = response.headers?.get?.("Retry-After");
+        const retryNum = retryHeader !== null && retryHeader !== undefined ? Number(retryHeader) : NaN;
+        if (Number.isFinite(retryNum) && retryNum >= 0) error.retryAfterSeconds = retryNum;
         throw error;
       }
       return data;
@@ -243,8 +251,9 @@
     const expires = data.expires_at || data.session_expires_at;
     const renewed = state.user && !changed && state.expires !== expires;
     if (changed && state.user) clearSession();
-    if (renewed) {
+      if (renewed) {
       state.dispose?.("session-renewal"); state.dispose = null;
+      window.AttendanceDraftViews?.cancel();
       window.AttendanceRoundsV2?.clearAccount(state.user.id, state.expires).catch(() => {});
       state.epoch += 1; viewVersion += 1; state.nav = null;
       for (const [controller, keepalive] of pending) if (!keepalive) controller.abort();
@@ -281,12 +290,14 @@
       const cleanupRevision = state.revision, cleanupAccount = state.user?.id, cleanupExpiry = state.expires;
       window.AttendanceRoundsV2?.cleanupSession(cleanupAccount, cleanupExpiry, data.server_time,
         () => state.revision === cleanupRevision && state.user?.id === cleanupAccount && state.expires === cleanupExpiry).catch(() => {});
+      return true;
     } catch (error) {
-      if (revision !== state.revision) return;
+      if (revision !== state.revision) return false;
       $("connection-dot").className = "dot error";
       $("connection-text").textContent = "Unavailable";
       message("auth-message", error.message, "error");
       keyState();
+      return false;
     }
   }
   async function credentialFor(binding) {
@@ -582,8 +593,8 @@
         else message("global-message", "Access reset. Reactivate this account before creating a new invitation.", "success");
       })), button("Password", () => operation(`Reset password: ${user.login_name}`, [{ name: "password", label: "New password", type: "password" }, reason], body => request(`/api/admin/users/${user.id}/password-reset`, "POST", body), async result => { await openView("people", people); invitation(result); })));
       actions.append(button("Email", () => operation(`Change email: ${user.login_name}`, [{ name: "email", label: "Email", type: "email", initial: user.email || "" }, reason], body => request(`/api/admin/users/${user.id}/email`, "PUT", body), async result => {
-        if (result.sign_in_required) { clearSession(); notifyTabs("authentication"); await bootstrap(); message("auth-message", "Email changed. Sign in with your new email.", "success"); }
-        else { await openView("people", people); message("global-message", "Email updated. The account holder must sign in again.", "success"); }
+        if (result.sign_in_required) { clearSession(); notifyTabs("authentication"); if (await bootstrap() !== false) message("auth-message", "Email changed. Sign in with your new email.", "success"); }
+        else { await openView("people", people); invitation(result); message("global-message", "Email updated. The account holder must sign in again.", "success"); }
       })));
       actions.append(button(user.active ? "Deactivate" : "Reactivate", () => confirmAccountState(user, version), user.active ? "secondary danger" : "secondary"));
       return [name, user.role, user.credential_enrolled ? "Completed" : "Needs setup", user.active ? "Active" : "Inactive", actions];
@@ -719,7 +730,7 @@
       check.setAttribute("aria-label", `Select ${event.action} at ${new Date(event.created_at * 1000).toLocaleString()}`);
       checks.set(event.id, check);
       check.addEventListener("change", () => { if (check.checked) selected.add(event.id); else selected.delete(event.id); updateSelection(); });
-      return [check, new Date(event.created_at * 1000).toLocaleString(), event.action, event.actor_id || "Local operator", event.reason || "—", button(deleted ? "Restore" : "Delete", () => confirmAuditAction(version, [event.id], deleted), deleted ? "secondary" : "secondary danger")];
+      return [check, new Date(event.created_at * 1000).toLocaleString(), event.action, event.actor_id || (event.action === "password_reset_requested" ? "Self-service recovery" : "Local operator"), event.reason || "—", button(deleted ? "Restore" : "Delete", () => confirmAuditAction(version, [event.id], deleted), deleted ? "secondary" : "secondary danger")];
     });
     all.addEventListener("change", () => { for (const [id, check] of checks) { check.checked = all.checked; if (all.checked) selected.add(id); else selected.delete(id); } updateSelection(); });
     content.append(table(["Select", "Time", "Action", "Actor", "Reason", "Actions"], rows));
@@ -799,7 +810,8 @@
         busy(form, async () => {
           const rawName = classInput.value.trim().replace(/\s+/g, " ");
           if (!rawName) { classInput.value = ""; classInput.reportValidity?.(); return; }
-          const matched = classesData.classes.find(item => item.name.trim().replace(/\s+/g, " ").toLowerCase() === rawName.toLowerCase());
+          const matches = classesData.classes.filter(item => item.name.trim().replace(/\s+/g, " ").toLowerCase() === rawName.toLowerCase());
+          const matched = matches.length === 1 ? matches[0] : null;
           await request("/api/lecturer/lessons", "POST", matched ? { class_id: matched.id, class_name: matched.name } : { class_name: rawName });
           if (current(version)) await openView("sessions", teacherSessions);
         });
@@ -965,8 +977,8 @@
         if (!sameAccount()) return;
         if (result.sign_in_required) {
           const canonicalEmail = result.user.login_name;
-          emailForm.reset(); clearSession(); $("login-name").value = canonicalEmail; notifyTabs("authentication"); await bootstrap();
-          message("auth-message", "Email changed. Sign in with your new email.", "success");
+          emailForm.reset(); clearSession(); $("login-name").value = canonicalEmail; notifyTabs("authentication");
+          if (await bootstrap() !== false) message("auth-message", "Email changed. Sign in with your new email.", "success");
         } else if (valid()) { emailPassword.value = ""; message("global-message", "Your email is unchanged.", "success"); }
       } catch (error) { if (valid()) message("global-message", error.message, "error"); }
       finally { changingEmail = false; if (valid() && emailForm.isConnected) emailSubmit.disabled = !emailEnabled; }
@@ -989,8 +1001,8 @@
         if (await window.AttendanceRoundsV2?.hasPendingWork(state.user.id)) throw new Error("Send or cancel your saved recording before changing your password.");
         if (!current(version)) return;
         await request("/api/me/password", "POST", { current_password: oldPassword.value, new_password: newPassword.value });
-        form.reset(); clearSession(); notifyTabs("authentication"); await bootstrap();
-        message("auth-message", "Password changed. Sign in with your new password.", "success");
+        form.reset(); clearSession(); notifyTabs("authentication");
+        if (await bootstrap() !== false) message("auth-message", "Password changed. Sign in with your new password.", "success");
       });
     });
   }
@@ -1034,8 +1046,8 @@
         if ($("reset-new-password").value !== $("reset-confirm-password").value) { $("reset-confirm-password").focus(); throw new Error("The new passwords do not match."); }
         await request("/api/auth/password-reset/complete", "POST", { request_id: passwordResetRequest, code: $("reset-code").value.trim(), new_password: $("reset-new-password").value });
         if (!active()) return;
-        $("password-reset-dialog").close(); clearSession(); notifyTabs("authentication"); await bootstrap();
-        message("auth-message", "Password reset. Sign in with your new password.", "success");
+        $("password-reset-dialog").close(); clearSession(); notifyTabs("authentication");
+        if (await bootstrap() !== false) message("auth-message", "Password reset. Sign in with your new password.", "success");
       }
     } catch (error) { if (active()) message("password-reset-message", error.message, "error"); }
     finally { if (active()) { controls.forEach(control => { control.disabled = false; }); $("reset-send").disabled = state.boot?.password_reset_email_enabled !== true; } }
@@ -1077,11 +1089,38 @@
       $("enroll-form").reset(); $("login-name").value = enrollment.user.login_name; keyState(); tabs("login"); message("auth-message", "Access setup completed. Sign in to continue.", "success");
     }, "auth-message");
   });
-  $("logout-button").addEventListener("click", async () => { state.dispose?.("session-ended"); state.dispose = null; window.AttendanceRoundsV2?.clearAccount(state.user?.id,state.expires).catch(() => {}); try { await request("/api/auth/logout", "POST", {}); clearSession(); notifyTabs("authentication"); await bootstrap(); } catch (error) { message("global-message", error.message, "error"); } });
+  let loggingOut = false;
+  $("logout-button").addEventListener("click", async () => {
+    if (loggingOut) return;
+    loggingOut = true;
+    const btn = $("logout-button");
+    btn.disabled = true;
+    try {
+      try {
+        await request("/api/auth/logout", "POST", {});
+      } catch (error) {
+        if (error.status !== 401) {
+          message("global-message", error.message, "error");
+          return;
+        }
+      }
+      clearSession(); notifyTabs("authentication"); await bootstrap();
+    } finally {
+      loggingOut = false;
+      btn.disabled = false;
+    }
+  });
   async function allowRenewal() {
     if (await window.AttendanceRoundsV2?.hasPendingWork(state.user?.id)) throw new Error("Send or cancel your saved recording before extending your sign-in.");
   }
-  $("renew-button").addEventListener("click", async () => { try { await allowRenewal(); message("renew-message", ""); $("renew-password").value = ""; $("renew-dialog").showModal(); } catch (error) { message("global-message",error.message,"error"); } });
+  let renewBusy = false;
+  $("renew-button").addEventListener("click", async () => {
+    if (renewBusy || $("renew-dialog").open) return;
+    renewBusy = true;
+    try { await allowRenewal(); message("renew-message", ""); $("renew-password").value = ""; if (!$("renew-dialog").open) $("renew-dialog").showModal(); }
+    catch (error) { message("global-message",error.message,"error"); }
+    finally { renewBusy = false; }
+  });
   $("renew-cancel").addEventListener("click", () => $("renew-dialog").close());
   $("renew-form").addEventListener("submit", event => { event.preventDefault(); busy(event.currentTarget, async () => { if (!state.user) throw new Error("Sign in again to renew your session."); await allowRenewal(); const result = await authenticate(state.user.login_name, $("renew-password").value, "reauthenticate"); $("renew-dialog").close(); $("renew-password").value = ""; setSession(result, true); notifyTabs("authentication"); message("global-message", "You are signed in for another 30 minutes.", "success"); }, "renew-message"); });
   $("login-name").addEventListener("input", keyState);
@@ -1097,7 +1136,7 @@
   });
   window.addEventListener("pageshow", event => { if (event.persisted) refreshContext(); });
   setInterval(updateClock, 1000);
-  (async () => { try { await reloadCredentials(); if (state.keys.size === 1) $("login-name").value = state.keys.keys().next().value; } catch (error) { message("auth-message", error.message, "error"); } keyState(); await bootstrap(); })();
+  (async () => { try { await reloadCredentials(); const distinct = new Set([...state.keys.values()].map(k => k.publicKey)); if (distinct.size === 1 && state.keys.size) $("login-name").value = [...state.keys.keys()].pop(); } catch (error) { message("auth-message", error.message, "error"); } keyState(); await bootstrap(); })();
 })();
 
 /* BEGIN GLASS DRAFT PRESENTATION HELPERS */
@@ -1318,7 +1357,7 @@
         run.closed = true;
         if (run.timer !== null) { win.clearTimeout(run.timer); run.timer = null; }
         host.classList.remove("view-leaving", "view-entering");
-        host.inert = prior.inert;
+        host.inert = false;
         host.style.minHeight = prior.height;
         if (prior.busy === null) host.removeAttribute("aria-busy"); else host.setAttribute("aria-busy", prior.busy);
         if (active === run) active = null;
@@ -1362,7 +1401,7 @@
     const workspace = doc.getElementById("workspace");
     if (workspace && win.MutationObserver) {
       const observer = new win.MutationObserver(() => { if (active && (!active.isCurrent() || workspace.hidden || !active.host.isConnected)) active.cancel(); });
-      observer.observe(workspace, { attributes: true, attributeFilter: ["hidden"], childList: true, subtree: true });
+      observer.observe(workspace, { attributes: true, attributeFilter: ["hidden"] });
     }
     win.addEventListener("pagehide", () => active?.cancel());
     doc.addEventListener("visibilitychange", () => { if (doc.visibilityState === "hidden") active?.skipMotion(); });

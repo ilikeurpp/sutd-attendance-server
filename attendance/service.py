@@ -98,6 +98,8 @@ class AuthService:
         self._processing_lock = threading.Lock()
         self._runtime_diagnostic_lock = threading.Lock()
         self._last_runtime_diagnostic = None
+        self._cleanup_lock = threading.Lock()
+        self._last_cleanup_check = -1e18
         if clock is None:
             utc_anchor, monotonic_anchor = time.time(), time.monotonic()
             self.clock = lambda: utc_anchor + (time.monotonic() - monotonic_anchor)
@@ -254,10 +256,11 @@ class AuthService:
         with self.store.connection() as db:
             user = self._authorized(db, actor)
             switch_lock = self._switch_lock(db, actor.browser_id) if user["role"] == "student" else None
+            feats = self.features(db=db)
         return {"user": self.user_view(user), "expires_at": actor.expires_at, "server_time": self.now(),
                 "account_switch_lock": switch_lock, "account_switch_students_only": True,
                 "account_switch_applies": user["role"] == "student",
-                "mode": "m2_capture" if self._capture_active() else "m1_foundation", **self.features()}
+                "mode": "m2_capture" if self._capture_active() else "m1_foundation", **feats}
 
     def _invitation(self, db, user_id):
         user = self._user(db, user_id)
@@ -441,12 +444,33 @@ class AuthService:
     def logout(self, actor):
         with self.store.transaction() as db:
             user = self._authorized(db, actor)
-            db.execute("UPDATE sessions SET revoked_at=? WHERE token_hash=?", (self.now(), actor.session_id))
+            now = self.now()
+            db.execute("UPDATE sessions SET revoked_at=? WHERE token_hash=?", (now, actor.session_id))
             db.execute("DELETE FROM challenges WHERE browser_id=?", (actor.browser_id,))
+            db.execute(
+                "UPDATE capture_readiness SET ready_until=0,observed_frames=0,updated_at=? "
+                "WHERE user_id=? AND browser_id=? AND round_id IN(SELECT id FROM capture_rounds WHERE state='prepared')",
+                (now, user["id"], actor.browser_id),
+            )
+            if self.store.backend == "postgresql":
+                v2_exists = db.execute("SELECT to_regclass('public.capture_v2_recordings')").fetchone()[0] is not None
+            else:
+                v2_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='capture_v2_recordings'").fetchone() is not None
+            if v2_exists:
+                rows = db.execute(
+                    "SELECT r.id FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id "
+                    "JOIN capture_rounds rnd ON rnd.id=a.round_id "
+                    "WHERE a.session_id=? AND a.user_id=? AND rnd.state='prepared' AND r.state='recording'",
+                    (actor.session_id, user["id"]),
+                ).fetchall()
+                for row in rows:
+                    db.execute("DELETE FROM capture_v2_chunks WHERE recording_id=?", (row["id"],))
+                    db.execute("UPDATE capture_v2_recordings SET state='cancelled',reserved_bytes=0,updated_at=? WHERE id=?", (now, row["id"]))
+                    db.execute("UPDATE capture_attempts SET status='manual_help',result_json=?,completed_at=? WHERE id=?", ('{"status":"error","reason":"student_logged_out"}', now, row["id"]))
             self._audit(db, user["id"], "logout", user["id"], "Account logged out; enrollment and lesson locks retained")
         return {"logged_out": True}
 
-    def create_user(self, actor, *, display_name, role, password, reason, email=None, login_name=None):
+    def create_user(self, actor, *, display_name, role, password, reason, email=None, login_name=None, hash_deadline=None):
         if email is not None and login_name is not None and email_address(email) != email_address(login_name):
             raise AppError(422, "invalid_email", "Use one email address for the account")
         name, label = email_address(email if email is not None else login_name), checked_text(display_name, "Display name", 100)
@@ -455,7 +479,7 @@ class AuthService:
             raise AppError(422, "invalid_role", "Choose student, lecturer or admin")
         with self.store.connection() as db:
             self._authorized(db, actor, {"admin"})
-        password_hash = self.passwords.hash(password)
+        password_hash = self.passwords.hash(password, deadline=hash_deadline)
         try:
             with self.store.transaction() as db:
                 admin = self._authorized(db, actor, {"admin"})
@@ -493,7 +517,7 @@ class AuthService:
         if not self.passwords.verify(user["password_hash"], current_password, deadline=hash_deadline):
             self.rates.failed(failure_key, self.now())
             raise AppError(401, "invalid_current_password", "The current password was not accepted")
-        password_hash = self.passwords.hash(new_password)
+        password_hash = self.passwords.hash(new_password, deadline=hash_deadline)
         with self.store.transaction() as db:
             current = self._authorized(db, actor)
             if current["password_hash"] != user["password_hash"]:
@@ -568,12 +592,12 @@ class AuthService:
                 raise AppError(404, "not_found", "Account was not found")
             return self._reset_device(db, user["id"], None, "Trusted local recovery: " + checked_reason(reason, 200))
 
-    def reset_password(self, actor, user_id, password, reason):
+    def reset_password(self, actor, user_id, password, reason, *, hash_deadline=None):
         checked_reason(reason)
         with self.store.connection() as db:
             self._authorized(db, actor, {"admin"})
             self._user(db, user_id)
-        password_hash = self.passwords.hash(password)
+        password_hash = self.passwords.hash(password, deadline=hash_deadline)
         with self.store.transaction() as db:
             admin = self._authorized(db, actor, {"admin"})
             self._user(db, user_id)
@@ -722,10 +746,11 @@ class AuthService:
             self._audit(db, admin["id"], "enrol_student", class_id, clean_reason)
             return {"enrolled": True, "enrolled_count": len(unique_ids)}
 
-    def _lesson_view(self, row):
+    def _lesson_view(self, row, features=None, db=None):
+        feats = features if features is not None else self.features(db=db)
         return {"id": row["id"], "class_id": row["class_id"], "class_name": row["class_name"],
                 "title": row["title"], "state": row["state"], "created_at": row["created_at"],
-                "closed_at": row["closed_at"], "created_by": row["created_by"], **self.features()}
+                "closed_at": row["closed_at"], "created_by": row["created_by"], **feats}
 
     def _lesson(self, db, lesson_id):
         row = db.execute("SELECT l.*,c.name AS class_name,c.lecturer_id FROM lessons l JOIN classes c ON c.id=l.class_id WHERE l.id=?", (lesson_id,)).fetchone()
@@ -757,8 +782,9 @@ class AuthService:
                 label = clean_title if clean_title is not None else class_row["name"]
                 lesson_id = uuid.uuid4().hex
                 db.execute("INSERT INTO lessons VALUES(?,?,?,'open',?,NULL,?)", (lesson_id, class_id, label, self.now(), user["id"]))
-                self._audit(db, user["id"], "open_lesson", lesson_id, "M1 roster lesson opened; audio disabled")
-                return {"lesson": self._lesson_view(self._lesson(db, lesson_id))}
+                audit_msg = "V2 acoustic lesson opened" if self.config.capture_v2_enabled else ("M2 acoustic lesson opened" if self.config.capture_enabled else "M1 roster lesson opened; audio disabled")
+                self._audit(db, user["id"], "open_lesson", lesson_id, audit_msg)
+                return {"lesson": self._lesson_view(self._lesson(db, lesson_id), db=db)}
         except sqlite3.IntegrityError as exc:
             raise AppError(409, "lesson_already_open", "Close the existing lesson for this class first") from exc
 
@@ -779,9 +805,10 @@ class AuthService:
             elif user["role"] == "lecturer":
                 query += " WHERE c.lecturer_id=?"
                 params = (user["id"],)
+            feats = self.features(db=db)
             lessons = []
             for row in db.execute(query + " ORDER BY l.created_at DESC,l.id DESC LIMIT 5000", params):
-                view = self._lesson_view(row)
+                view = self._lesson_view(row, features=feats)
                 if not student:
                     view["pending_review_count"] = row["pending_review_count"]
                 lessons.append(view)
@@ -810,7 +837,7 @@ class AuthService:
                 self._audit(db, user["id"], "close_lesson", lesson_id, reason)
             else:
                 checked_reason(reason)
-            return {"lesson": self._lesson_view(self._lesson(db, lesson_id))}
+            return {"lesson": self._lesson_view(self._lesson(db, lesson_id), db=db)}
 
     def _enter(self, db, user, browser_id, lesson_id):
         if user["role"] != "student":
@@ -832,7 +859,7 @@ class AuthService:
         with self.store.transaction() as db:
             user = self._authorized(db, actor, {"student"})
             lesson = self._enter(db, user, actor.browser_id, lesson_id)
-            return {"lesson": self._lesson_view(lesson), "entered": True}
+            return {"lesson": self._lesson_view(lesson, db=db), "entered": True}
 
     def audit(self, actor, limit=100, *, deleted=False):
         if type(limit) is not int or not 1 <= limit <= 200:
@@ -899,11 +926,14 @@ class AuthService:
                     self._last_runtime_diagnostic = code
         return {"available": False, "state": "runtime_unavailable"}
 
-    def runtime_availability(self):
+    def runtime_availability(self, db=None):
         if self.capture_runtime is None:
             return self._runtime_unavailable()
         try:
-            value = self.capture_runtime.availability()
+            try:
+                value = self.capture_runtime.availability(db=db)
+            except TypeError:
+                value = self.capture_runtime.availability()
             if not isinstance(value, dict) or value.get("available") is not True:
                 return self._runtime_unavailable(value.get("reason") if isinstance(value, dict) else "invalid_response")
             with self._runtime_diagnostic_lock:
@@ -923,10 +953,10 @@ class AuthService:
             return bool(getattr(self.capture_runtime,"configured",False))
         return self.config.capture_enabled
 
-    def features(self):
+    def features(self, db=None):
         active=self._capture_active()
         return {"audio_capture_enabled": active,
-                "automatic_verification_enabled": active and self.runtime_availability()["available"]}
+                "automatic_verification_enabled": active and self.runtime_availability(db=db)["available"]}
 
     def _capture_enabled(self):
         if not self._capture_active():
@@ -935,14 +965,26 @@ class AuthService:
     def capture_info(self, actor):
         with self.store.connection() as db:
             self._authorized(db, actor)
+            runtime = self.runtime_availability(db=db)
         return {"mode": "m2_capture", "capture_enabled": self._capture_active(),
-                "playback_mode": self.config.playback_mode, "runtime": self.runtime_availability(), "min_score_raw": self.config.min_score_raw,
+                "playback_mode": self.config.playback_mode, "runtime": runtime, "min_score_raw": self.config.min_score_raw,
                 "limits": {"max_seconds": 12, "max_bytes": CAPTURE_MAX_BYTES, "sample_rates": list(CAPTURE_RATES),
                            "ready_fresh_seconds": 15, "armed_seconds": 60, "upload_seconds": 45},
                 "signal": SIGNAL, "server_time": self.now()}
 
     def _capture_cleanup(self, db):
         now = self.now()
+        if callable(getattr(self.capture_runtime, "close_round_in_tx", None)):
+            if self.store.backend == "postgresql":
+                v2_exists = db.execute("SELECT to_regclass('public.capture_v2_rounds')").fetchone()[0] is not None
+            else:
+                v2_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='capture_v2_rounds'").fetchone() is not None
+            if v2_exists:
+                for row in db.execute(
+                    "SELECT r.id FROM capture_rounds r JOIN capture_v2_rounds v ON v.round_id=r.id "
+                    "WHERE r.state='prepared' AND r.expires_at<=?", (now,),
+                ).fetchall():
+                    self.capture_runtime.close_round_in_tx(db, row["id"])
         db.execute("UPDATE capture_rounds SET state='closed' WHERE state='prepared' AND expires_at<=?", (now,))
         db.execute("DELETE FROM capture_result_proofs WHERE expires_at<=? OR consumed_at IS NOT NULL", (now,))
         db.execute("UPDATE capture_attempts SET status='incomplete',completed_at=?,result_json=? WHERE status='reserved' AND round_id IN(SELECT id FROM capture_rounds WHERE state='closed' OR upload_deadline<?)",
@@ -953,17 +995,24 @@ class AuthService:
 
     def _needs_capture_cleanup(self, db, now=None):
         now = self.now() if now is None else now
-        return bool(
-            db.execute("SELECT 1 FROM capture_rounds WHERE state='prepared' AND expires_at<=? LIMIT 1", (now,)).fetchone()
-            or db.execute("SELECT 1 FROM capture_result_proofs WHERE expires_at<=? OR consumed_at IS NOT NULL LIMIT 1", (now,)).fetchone()
-            or db.execute("SELECT 1 FROM capture_attempts WHERE status='reserved' AND round_id IN(SELECT id FROM capture_rounds WHERE state='closed' OR upload_deadline<?) LIMIT 1", (now,)).fetchone()
-            or db.execute("SELECT 1 FROM capture_attempts WHERE status IN('queued','processing') AND received_at<? LIMIT 1", (now - 86400,)).fetchone()
-            or db.execute("SELECT 1 FROM capture_attempts WHERE completed_at IS NOT NULL AND completed_at<? AND wav_bytes IS NOT NULL LIMIT 1", (now - 3600,)).fetchone()
-        )
+        return db.execute(
+            "SELECT 1 WHERE "
+            "EXISTS(SELECT 1 FROM capture_rounds WHERE state='prepared' AND expires_at<=?) "
+            "OR EXISTS(SELECT 1 FROM capture_result_proofs WHERE expires_at<=? OR consumed_at IS NOT NULL) "
+            "OR EXISTS(SELECT 1 FROM capture_attempts WHERE status='reserved' AND round_id IN(SELECT id FROM capture_rounds WHERE state='closed' OR upload_deadline<?)) "
+            "OR EXISTS(SELECT 1 FROM capture_attempts WHERE status IN('queued','processing') AND received_at<?) "
+            "OR EXISTS(SELECT 1 FROM capture_attempts WHERE completed_at IS NOT NULL AND completed_at<? AND wav_bytes IS NOT NULL)",
+            (now, now, now, now - 86400, now - 3600),
+        ).fetchone() is not None
 
     def _cleanup_if_needed(self):
+        now = self.now()
+        with self._cleanup_lock:
+            if 0.0 <= now - self._last_cleanup_check < 0.5:
+                return
+            self._last_cleanup_check = now
         with self.store.connection() as db:
-            if not self._needs_capture_cleanup(db):
+            if not self._needs_capture_cleanup(db, now=now):
                 return
         with self.store.transaction() as db:
             self._capture_cleanup(db)
@@ -1044,24 +1093,29 @@ class AuthService:
         self._cleanup_if_needed()
         with self.store.connection() as db:
             _, row, lesson = self._teacher_round(db, actor, round_id)
+            roster = db.execute("SELECT u.* FROM users u JOIN enrolments e ON e.student_id=u.id WHERE e.class_id=? ORDER BY u.login_name LIMIT 500", (lesson["class_id"],)).fetchall()
+            readiness_map = {r["user_id"]: r for r in db.execute("SELECT * FROM capture_readiness WHERE round_id=?", (round_id,))}
+            attempts_map = {r["user_id"]: r for r in db.execute("SELECT * FROM capture_attempts WHERE round_id=?", (round_id,))}
             students = []
-            for user in db.execute("SELECT u.* FROM users u JOIN enrolments e ON e.student_id=u.id WHERE e.class_id=? ORDER BY u.login_name LIMIT 200", (lesson["class_id"],)):
-                ready = db.execute("SELECT * FROM capture_readiness WHERE round_id=? AND user_id=?", (round_id, user["id"])).fetchone()
+            for user in roster:
+                uid = user["id"]
+                ready = readiness_map.get(uid)
                 view = self._ready_view(ready)
                 if not user["active"] or (ready and ready["generation"] != user["generation"]):
                     view.update(ready=False, eligible=False)
-                attempt = db.execute("SELECT * FROM capture_attempts WHERE round_id=? AND user_id=?", (round_id, user["id"])).fetchone()
-                students.append({"id": user["id"], "login_name": user["login_name"], "display_name": user["display_name"],
+                attempt = attempts_map.get(uid)
+                students.append({"id": uid, "login_name": user["login_name"], "display_name": user["display_name"],
                                  **view, "capture": self._capture_view(attempt, lesson["id"]) if attempt else None})
             return {"round": self._round_view(row), "students": students,
                     "ready_count": sum(x["ready"] for x in students), "server_time": self.now()}
 
-    def _session_context(self, db, lesson):
+    def _session_context(self, db, lesson, features=None):
         following = []
         if lesson["state"] == "closed":
             following = db.execute("SELECT l.*,c.name class_name FROM lessons l JOIN classes c ON c.id=l.class_id WHERE l.class_id=? AND l.state='open' AND l.id<>? ORDER BY l.created_at DESC,l.id DESC LIMIT 2", (lesson["class_id"], lesson["id"])).fetchall()
-        return {"lesson": self._lesson_view(lesson),
-                "next_lesson": self._lesson_view(following[0]) if len(following) == 1 else None}
+        feats = features if features is not None else self.features(db=db)
+        return {"lesson": self._lesson_view(lesson, features=feats),
+                "next_lesson": self._lesson_view(following[0], features=feats) if len(following) == 1 else None}
 
     def teacher_current_round(self, actor, lesson_id):
         self._capture_enabled()
@@ -1501,7 +1555,7 @@ class AuthService:
                     student, history.get(sid, []), decisions.get(sid), lesson, frozen, reviews.get(sid),
                     review_reason=review_notes.get(sid), armed=(sid in armed_ids)
                 ))
-            return {"lesson": self._lesson_view(lesson), "students": students,
+            return {"lesson": self._lesson_view(lesson, db=db), "students": students,
                     "counts": {name: sum(row["attendance"] == name for row in students) for name in ("present", "absent", "not_submitted", "pending", "review_required")},
                     "roster_scope": "closed_lesson_roster" if frozen else "current_class_roster", "server_time": self.now()}
 
@@ -1524,7 +1578,7 @@ class AuthService:
             student = self._authorized(db, actor, {"student"})
             lesson = self._lesson(db, lesson_id)
             summary = self._student_attendance(db, student, lesson)
-            return {"lesson": self._lesson_view(lesson), "attendance": summary, "server_time": self.now()}
+            return {"lesson": self._lesson_view(lesson, db=db), "attendance": summary, "server_time": self.now()}
 
     def request_attendance_review(self, actor, lesson_id: str, reason: str = ""):
         clean_reason = checked_reason(reason)
@@ -1541,7 +1595,7 @@ class AuthService:
                 audit_reason = clean_reason if clean_reason != "--" else "Student requested lecturer review of closed-session absence"
                 self._audit(db, student["id"], "request_attendance_review", lesson_id, audit_reason)
                 summary.update(review_requested_at=now, can_request_review=False, review_reason=None if clean_reason == "--" else clean_reason)
-            return {"lesson": self._lesson_view(lesson), "attendance": summary, "server_time": self.now()}
+            return {"lesson": self._lesson_view(lesson, db=db), "attendance": summary, "server_time": self.now()}
 
     @staticmethod
     def _attendance_date_start(value):
@@ -1603,6 +1657,7 @@ class AuthService:
             review_notes = {row["target_id"]: row["reason"] for row in db.execute(
                 f"SELECT target_id, reason FROM audit WHERE action='request_attendance_review' AND actor_id=? AND target_id IN ({bounds}) ORDER BY id", keys)
                 if row["target_id"] and row["reason"] and row["reason"] not in {"--", "Student requested lecturer review of closed-session absence"}}
+            feats = self.features(db=db)
             entries = []
             for lesson in visible:
                 lid = lesson["id"]
@@ -1611,7 +1666,7 @@ class AuthService:
                     lesson, bool(lesson["frozen"]), reviews.get(lid),
                     review_reason=review_notes.get(lid), armed=(lid in armed_lesson_ids)
                 )
-                entries.append({"lesson": self._lesson_view(lesson), "attendance": summary})
+                entries.append({"lesson": self._lesson_view(lesson, features=feats), "attendance": summary})
             return {"entries": entries, "truncated": len(lessons) > _ATTENDANCE_HISTORY_LIMIT, "server_time": self.now()}
 
     def _receipt_access(self, db, context, capture_id, receipt_token):

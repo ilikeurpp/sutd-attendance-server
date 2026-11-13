@@ -79,8 +79,11 @@ class PiBridge:
                        (self.device_id, value["session_id"], self.clock(), int(model_ok), int(value["speaker_ready"])))
         return {"registered": True, "server_time": self.clock(), "model_binding_valid": model_ok}
 
-    def availability(self, kind):
-        with self.store.connection() as db:
+    def availability(self, kind, db=None):
+        if db is None:
+            with self.store.connection() as conn:
+                row = conn.execute("SELECT * FROM cloud_pi_devices WHERE id=?", (self.device_id,)).fetchone()
+        else:
             row = db.execute("SELECT * FROM cloud_pi_devices WHERE id=?", (self.device_id,)).fetchone()
         ready = bool(row and row["seen_at"] > self.clock() - HEARTBEAT_SECONDS
                      and row["runtime_ready"] and (kind == "infer" or row["speaker_ready"]))
@@ -182,8 +185,8 @@ class RemoteRuntime:
     def __init__(self, bridge):
         self.bridge = bridge
 
-    def availability(self):
-        return self.bridge.availability("infer")
+    def availability(self, db=None):
+        return self.bridge.availability("infer", db=db)
 
     def process(self, wav_bytes):
         # No expected digit, account ID or lesson code is sent to the AI worker.
@@ -197,8 +200,8 @@ class RemotePlayer:
     def __init__(self, bridge):
         self.bridge = bridge
 
-    def availability(self):
-        return self.bridge.availability("playback")
+    def availability(self, db=None):
+        return self.bridge.availability("playback", db=db)
 
     def play(self, wav_bytes):
         result = self.bridge.dispatch("playback", wav_bytes)

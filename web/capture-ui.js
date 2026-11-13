@@ -34,15 +34,15 @@
     return candidates.length === 1 ? candidates[0] : null;
   }
 
-  function describe(capture) {
-    if (!capture) return "—";
-    if (capture.manual_decision) return "Reviewed";
+  function describe(capture, user) {
+    if (!capture) return user?.basis === "lecturer" ? "Reviewed" : "—";
+    if (capture.manual_decision || user?.basis === "lecturer") return "Reviewed";
     return recordingLabels[capture.status] || "Needs review";
   }
   function csvDownloadName(lesson) {
     const slug = String(lesson?.class_name || lesson?.title || "session").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "session";
     const parts = Number.isFinite(lesson?.created_at)
-      ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Singapore", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(lesson.created_at * 1000)
+      ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Singapore", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(lesson.created_at * 1000)
       : [];
     const get = type => parts.find(p => p.type === type)?.value || "";
     const stamp = get("year") ? `${get("year")}-${get("month")}-${get("day")}-${get("hour")}${get("minute")}` : "session";
@@ -161,7 +161,7 @@
     }
     async function requestHelp(){
       if(!active() || closedLiveSession || !round)return;help.disabled=true;
-      try{const data=await ctx.request(`/api/rounds/${round.id}/help`,"POST",{reason:"Student requests lecturer review for an incomplete or unsuccessful capture"});if(active() && !closedLiveSession){capture=data.capture;discard();show();}}
+      try{const data=await ctx.request(`/api/rounds/${round.id}/help`,"POST",{reason:"Student requests lecturer review for an incomplete or unsuccessful capture"});if(active() && !closedLiveSession){capture=data.capture;discard();phase="idle";show();}}
       catch(error){if(active() && !closedLiveSession)ctx.notify(error.message,"error");}finally{help.disabled=false;}
     }
     async function sendSealed(){
@@ -173,7 +173,7 @@
           const hash=await crypto.subtle.digest("SHA-256",recording.bytes.slice(44));if(!stillSending())return;
           recording.metadata={capture_id:recording.captureId,pcm_sha256:[...new Uint8Array(hash)].map(value=>value.toString(16).padStart(2,"0")).join(""),sample_rate:recording.rate,sample_count:(recording.bytes.byteLength-44)/2};
         }
-        if(!recording.challenge)recording.challenge=await ctx.request(`/api/rounds/${recording.roundId}/capture-challenge`,"POST",recording.metadata);
+        if(!recording.challenge || recording.challenge.expires_at <= (Date.now()/1000) + 5){recording.challenge=await ctx.request(`/api/rounds/${recording.roundId}/capture-challenge`,"POST",recording.metadata);recording.headers=null;}
         if(!stillSending())return;
         if(!recording.headers){const signature=await ctx.sign(recording.challenge);if(!stillSending())return;recording.headers={"X-Capture-ID":recording.captureId,"X-Capture-Challenge":recording.challenge.challenge_id,"X-Capture-Signature":signature};}
         const data=await ctx.request(`/api/rounds/${recording.roundId}/captures`,"POST",recording.bytes,{raw:true,headers:recording.headers});if(!stillSending())return;
@@ -186,7 +186,6 @@
     }
     async function startListening(){
       if(!active() || closedLiveSession || microphone || round?.state!=="prepared" || ctx.remaining()<180)return;
-      await acquireWakeLock();
       const roundId=round.id;phase="permission";ui.result.textContent="";
       const owned=new window.AttendanceCapture.MicrophoneCapture(
         value=>{if(active() && microphone===owned){phase=value==="complete"?"retaining":value;show();}},
@@ -201,7 +200,7 @@
         },
         error=>{if(active() && microphone===owned){microphone=null;releaseWakeLock();phase="idle";ctx.notify(error.message,"error");stopListening(true);}}
       );
-      microphone=owned;show();try{await owned.start();}catch(error){if(active() && microphone===owned){microphone=null;releaseWakeLock();phase="idle";ctx.notify(error.message,"error");show();}}
+      microphone=owned;show();acquireWakeLock();try{await owned.start();}catch(error){if(active() && microphone===owned){microphone=null;releaseWakeLock();phase="idle";ctx.notify(error.message,"error");show();}}
     }
 
     async function followClosedSession(nextSession) {
@@ -302,8 +301,8 @@
         const live = students.find(item => item.id === user.student_id);
         const capture = live?.capture || (user.latest_capture_status ? { status: user.latest_capture_status } : null);
         const latestCapture = lesson.state === "closed" && user.submitted_capture_count === 0 && capture?.status !== "verified" ? null : capture;
-        const recording = latestCapture ? describe(latestCapture) : lesson.state === "closed" ? "—" : live?.ready ? "Ready" : live?.eligible ? "Admitted" : "Waiting";
-        return `${user.student_id}:${user.display_name}:${user.login_name}:${recording}:${user.attendance}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}:${user.submitted_capture_count}:${user.attempt_count}:${user.armed_in_lesson}:${live?.ready}:${live?.eligible}`;
+        const recording = (latestCapture || user.basis === "lecturer") ? describe(latestCapture, user) : lesson.state === "closed" ? "—" : live?.ready ? "Ready" : live?.eligible ? "Admitted" : "Waiting";
+        return `${user.student_id}:${user.display_name}:${user.login_name}:${recording}:${user.attendance}:${user.basis}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}:${user.submitted_capture_count}:${user.attempt_count}:${user.armed_in_lesson}:${live?.ready}:${live?.eligible}`;
       }).join(";")}`;
       if (signature !== lastRosterSignature && !roster.matches?.(":active")) {
         lastRosterSignature = signature;
@@ -315,7 +314,7 @@
           const live = students.find(item => item.id === user.student_id), row = node("tr"), review = node("td"), recordingCell=node("td"), attendanceCell=node("td");
           const capture = live?.capture || (user.latest_capture_status ? { status: user.latest_capture_status } : null);
           const latestCapture = lesson.state === "closed" && user.submitted_capture_count === 0 && capture?.status !== "verified" ? null : capture;
-          const recording = latestCapture ? describe(latestCapture) : lesson.state === "closed" ? "—" : live?.ready ? "Ready" : live?.eligible ? "Admitted" : "Waiting";
+          const recording = (latestCapture || user.basis === "lecturer") ? describe(latestCapture, user) : lesson.state === "closed" ? "—" : live?.ready ? "Ready" : live?.eligible ? "Admitted" : "Waiting";
           recordingCell.append(node("span", recording, `status${live?.ready || latestCapture?.status === "verified" ? " capture-open" : ""}`));
           attendanceCell.append(node("span", attendanceLabels[user.attendance] || "Unchecked", `status attendance-state-${user.attendance || "not_submitted"}`));
           const studentCell = node("td", user.display_name);

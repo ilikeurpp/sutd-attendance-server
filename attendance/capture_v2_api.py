@@ -63,7 +63,7 @@ def install_routes(app, service, actor):
     @app.put("/api/v2/recordings/{recording_id}/chunks/{index}")
     async def chunk(recording_id: str, index: int, request: Request):
         from starlette.concurrency import run_in_threadpool
-        principal = actor(request)
+        principal = getattr(request.state, "capture_actor", None) or await run_in_threadpool(actor, request)
         audio = await request.body()
         return await run_in_threadpool(engine.chunk, principal, recording_id, index, audio, request.headers.get("x-chunk-sha256"))
 

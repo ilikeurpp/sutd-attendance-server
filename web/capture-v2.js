@@ -19,15 +19,15 @@
     if (fresh) Object.assign(lesson, fresh);
     return next || null;
   }
-  function description(capture) {
-    if (!capture) return "—";
-    if (capture.manual_decision) return "Reviewed";
+  function description(capture, user) {
+    if (!capture) return user?.basis === "lecturer" ? "Reviewed" : "—";
+    if (capture.manual_decision || user?.basis === "lecturer") return "Reviewed";
     return ({ reserved: "Recording", queued: "Received", processing: "Processing…", verified: "Complete",
       not_verified: "Needs review", incomplete: "Needs review", manual_help: "Needs review" })[capture.status] || "Received";
   }
   function csvDownloadName(lesson) {
     const classSlug = (lesson.class_name || lesson.title || "class").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "class";
-    const now = new Date();
+    const now = Number.isFinite(lesson?.created_at) ? new Date(lesson.created_at * 1000) : new Date();
     const parts = new Intl.DateTimeFormat("en-SG", {
       timeZone: "Asia/Singapore",
       year: "numeric",
@@ -68,6 +68,7 @@
     progress.max = 330; progress.value = 0; progress.setAttribute("aria-label", student ? "Recording duration or upload progress" : "Ready participants");
     panel.append(panelHeading, stageRow, disclosure, detail, progress, progressLabel, controls, result);
     ctx.host.replaceChildren(header, panel);
+    if ("inert" in ctx.host) ctx.host.inert = false;
     const ui = { panel, stage, icon, detail, controls, result, progress, progressLabel, disclosure, attendance, session, hub };
     showHeader(ui, lesson, info);
     return ui;
@@ -141,7 +142,7 @@
       } catch {}
     }
     let finishFrame = null, stopFrame = null, readyTask = null, lastReady = -1, lastReadyAttempt = -Infinity, captureEpoch = 0, serverOffset = info.server_time - Date.now() / 1000;
-    let deadlineTimer = null, heartbeat = null, uploadAbort = null, attendance = null, closedLiveSession = false;
+    let deadlineTimer = null, heartbeat = null, uploadAbort = null, attendance = null, closedLiveSession = false, localCheckedRound = null, autoSent = false;
     const active = () => alive && ctx.current() && ctx.account()?.id === accountId && ctx.sessionExpiresAt() === sessionExpiry;
     const start = button("Start recording", startRecording, "primary");
     const send = button("Send recording", () => sendRecording(false), "primary");
@@ -164,12 +165,13 @@
         return;
       }
       const capturing = Boolean(mic), pending = Boolean(local && !accepted(recording));
+      const cancelledInPrepared = round?.state === "prepared" && ["cancelled", "expired"].includes(recording?.state);
       start.hidden = !round || round.state !== "prepared" || capturing || actionBusy || (pending && local?.state !== "reserving") || accepted(recording) || lesson.state === "closed";
-      if (recording && (!local || local.id !== recording.id)) start.hidden = true;
-      if (local && local.ownerTab !== tabId && !local.manifest) start.hidden = true;
+      if (recording && !cancelledInPrepared && (!local || local.id !== recording.id)) start.hidden = true;
+      if (local && local.ownerTab !== tabId && !local.manifest && local.state !== "reserving") start.hidden = true;
       start.textContent = local?.state === "reserving" ? "Retry recording setup" : "Start recording";
-      start.disabled = ctx.remaining() < info.limits.session_required_at_arm_seconds;
-      stop.hidden = !capturing; discard.hidden = !local && !capturing;
+      start.disabled = ctx.remaining() < (info.limits?.session_required_at_arm_seconds ?? 600);
+      stop.hidden = !capturing || round?.state === "prepared"; discard.hidden = !local && !capturing;
       discard.disabled = phase === "discarding";
       send.hidden = !hasFile() || capturing || actionBusy || accepted(recording);
       send.disabled = round?.playback?.state !== "completed" || !Number.isFinite(round?.playback?.finished_at) || now() >= (recording?.upload_deadline ?? local?.uploadDeadline ?? 0);
@@ -188,7 +190,7 @@
         stopped_early: "Stopped early", delivery_error: "Recording saved", discarding: "Deleting recording…" };
       const label = complete ? "Complete" : needsReview ? "Needs review" : processing ? "Processing recording…" :
         settled && attendance?.attendance === "absent" ? "Absent" : labels[phase] || (accepted(recording) ? "Recording received" :
-          round?.state === "closed" ? "Round closed" : recording && !local ? "Recording already exists" :
+          round?.state === "closed" ? "Round closed" : recording && !cancelledInPrepared && !local ? "Recording already exists" :
           round?.state === "started" ? "Round started" : round ? "Ready to record" : "Waiting for a round");
       showStage(ui, label, complete ? "complete" : processing || phase === "uploading" ? "loading" : "");
       const manualReason = settled && attendance?.manual_reason;
@@ -205,8 +207,8 @@
       else if (!start.hidden && start.disabled) detail = "Renew your sign-in before recording.";
       else if (hasFile() && !local.normalTail) detail = "Send after playback. Your lecturer may need to review this recording.";
       else if (hasFile()) detail = "Keep this page open until your recording is sent.";
-      else if (local && local.ownerTab !== tabId) detail = "Return to the recording tab or cancel and ask for a new round.";
-      else if (recording && !local && !accepted(recording)) detail = "Ask your lecturer for another round or a review.";
+      else if (local && local.ownerTab !== tabId && local.state !== "reserving") detail = "Return to the recording tab or cancel and ask for a new round.";
+      else if (recording && !cancelledInPrepared && !local && !accepted(recording)) detail = "Ask your lecturer for another round or a review.";
       setText(ui.detail, detail); ui.detail.hidden = !detail;
     }
     function clearCaptureTimers() { clearTimeout(deadlineTimer); clearInterval(heartbeat); deadlineTimer = heartbeat = null; }
@@ -235,12 +237,12 @@
     }
     function applyRound(value) {
       round = tracker.update(value);
-      if (mic && round?.playback?.state === "completed" && Number.isFinite(round.playback.finished_at) && finishFrame === null) {
+      if (mic && timeline && local && round?.playback?.state === "completed" && Number.isFinite(round.playback.finished_at) && finishFrame === null) {
         finishFrame = timeline.total; stopFrame = finishFrame + Math.ceil(local.sampleRate * info.limits.tail_seconds); phase = "tail"; show();
       }
     }
     async function acknowledgeReady() {
-      if (!active() || !mic || !timeline || timeline.total < 256 || readyTask || timeline.total <= lastReady || performance.now() - lastReadyAttempt < 4500) return;
+      if (!active() || !mic || !timeline || timeline.total < 256 || readyTask || timeline.total <= lastReady || performance.now() - lastReadyAttempt < 3500) return;
       const frames = timeline.total, rid = local.id, rate = local.sampleRate, epoch = captureEpoch;
       lastReadyAttempt = performance.now();
       const task = ctx.request(`/api/v2/rounds/${local.roundId}/ready`, "POST", { active: true, recording_id: rid, sample_rate: rate, observed_frames: frames }, { timeoutMs: 8000 });
@@ -259,17 +261,16 @@
       physicalStop(); markInactive(local); phase = "freezing"; actionBusy = true; show();
       try {
         const frozen = await ownedTimeline.freeze(reason, normalTail); if (!active() || epoch !== captureEpoch) return; local = frozen;
-        phase = normalTail ? "retained" : reason; busyAccounts.add(accountId); actionBusy = false; show();
-        if (normalTail && document.visibilityState !== "hidden") await sendRecording(true);
+        phase = normalTail ? "retained" : reason; busyAccounts.add(accountId); actionBusy = false; autoSent = false; show();
+        if (normalTail && document.visibilityState !== "hidden") { autoSent = true; await sendRecording(true); }
       } catch (error) { if (active() && epoch === captureEpoch) fault(error); }
       finally { if (epoch === captureEpoch) { actionBusy = false; if (active()) show(); } }
     }
     async function startRecording() {
-      if (!active() || mic || actionBusy || round?.state !== "prepared" || ctx.remaining() < info.limits.session_required_at_arm_seconds) return;
-      await acquireWakeLock();
+      if (!active() || mic || actionBusy || round?.state !== "prepared" || ctx.remaining() < (info.limits?.session_required_at_arm_seconds ?? 600)) return;
       const epoch = ++captureEpoch;
       actionBusy = true; phase = "reserving"; finishFrame = stopFrame = null; lastReady = -1; lastReadyAttempt = -Infinity;
-      const rid = local?.id || E.id(), roundId = round.id;
+      const rid = (local && local.roundId === round.id && !local.manifest) ? local.id : E.id(), roundId = round.id;
       const owned = new E.WholeMicrophone((samples, frameStart) => {
         if (!active() || mic !== owned) { owned.stop(); releaseWakeLock(); timeline?.cancel().catch(() => {}); return; }
         const state = timeline.push(samples, frameStart);
@@ -280,12 +281,16 @@
       mic = owned; show();
       try {
         const rate = await owned.prepare(); if (!active() || epoch !== captureEpoch || mic !== owned) { owned.stop(); releaseWakeLock(); return; }
+        acquireWakeLock();
         await store.capacity(rate); if (!active() || epoch !== captureEpoch || mic !== owned) { owned.stop(); releaseWakeLock(); return; }
         local = { id: rid, accountId, roundId, lessonId: lesson.id, sampleRate: rate, sessionExpiry, ownerTab: tabId,
           state: "reserving", sampleCount: 0, chunkCount: 0, createdAt: Date.now(), updatedAt: Date.now() };
-        const winner = await store.create(local);
+        let winner = await store.create(local);
         if (!active() || epoch !== captureEpoch || mic !== owned) { owned.stop(); releaseWakeLock(); if (winner.ownerTab === tabId) await store.remove(winner.id); return; }
-        if (winner.ownerTab !== tabId && ["recording", "reserving"].includes(winner.state)) throw new Error("A recording for this round already belongs to another tab. Use that tab or discard it there.");
+        if (winner.ownerTab !== tabId && winner.state === "recording") throw new Error("A recording for this round already belongs to another tab. Use that tab or discard it there.");
+        if (winner.ownerTab !== tabId && winner.state === "reserving" && !winner.manifest) {
+          winner = await store.update(winner.id, { ownerTab: tabId, sampleRate: rate, sessionExpiry, updatedAt: Date.now() }) || winner;
+        }
         if (winner.manifest) { local = winner; physicalStop(); phase = "retained"; return; }
         local = winner; busyAccounts.add(accountId);
         const data = await ctx.request(`/api/v2/rounds/${roundId}/recordings`, "POST", { recording_id: winner.id, sample_rate: rate, max_seconds: 330 });
@@ -333,10 +338,11 @@
     async function loadLocal() {
       await store.purge(record => active() && record.accountId === accountId && (record.sessionExpiry < sessionExpiry || record.sessionExpiry <= now() || (record.uploadDeadline && record.uploadDeadline <= now())));
       if (!active() || !round) return;
+      localCheckedRound = round.id;
       local = await store.find(accountId, round.id); if (!active()) return;
       if (local) {
         if (local.manifest) { phase = local.stopReason === "hard_limit" ? "hard_limit" : local.normalTail ? "retained" : "stopped_early"; busyAccounts.add(accountId); }
-        else if (local.state === "recording") { phase = "idle"; ui.detail.textContent = "Your recording is open in another tab or was interrupted. Cancel it before asking your lecturer for a fresh round."; }
+        else if (local.state === "recording") { phase = "idle"; }
       }
     }
     async function poll() {
@@ -356,16 +362,16 @@
           return;
         }
         if (round && round.id !== data.round?.id && local) await cancelRecording("Round changed; previous recording discarded");
-        if (!active()) return;
+        if (!active() || epoch !== captureEpoch) return;
         applyRound(data.round);
         if (round !== data.round) return;
         recording = data.recording;
         if (local && recording?.id === local.id && accepted(recording)) { captureEpoch += 1; physicalStop(); uploadAbort?.abort(); await store.remove(local.id); local = null; timeline = null; busyAccounts.delete(accountId); phase = "idle"; actionBusy = false; }
         if (mic && (round?.state === "closed" || (round?.state === "started" && !data.readiness?.eligible) || ["failed", "uncertain"].includes(round?.playback?.state))) await cancelRecording("Round cancelled, playback failed, or recording was not admitted");
-        if (!local && round && !accepted(recording)) await loadLocal();
-        if (local && ["cancelled", "expired"].includes(recording?.state)) await cancelRecording("Recording was cancelled or expired", false);
-        if (local && now() >= (recording?.upload_deadline ?? local.uploadDeadline ?? Infinity) && !mic) { await cancelRecording("The upload deadline ended", false); ctx.notify("Time to send this recording has ended. The saved copy was deleted; ask your lecturer for attendance review.", "error"); }
-        const summary = await ctx.request(`/api/lessons/${lesson.id}/attendance`,"GET",undefined,{timeoutMs:8000}); if (!active()) return;
+        if (!local && round && !accepted(recording) && localCheckedRound !== round.id) await loadLocal();
+        if (local && recording?.id === local.id && ["cancelled", "expired"].includes(recording?.state)) await cancelRecording("Recording was cancelled or expired", false);
+        if (local && now() >= (recording?.upload_deadline ?? local.uploadDeadline ?? Infinity) && !mic && phase !== "uploading") { await cancelRecording("The upload deadline ended", false); ctx.notify("Time to send this recording has ended. The saved copy was deleted; ask your lecturer for attendance review.", "error"); }
+        const summary = await ctx.request(`/api/lessons/${lesson.id}/attendance`,"GET",undefined,{timeoutMs:8000}); if (!active() || epoch !== captureEpoch) return;
         if (summary.lesson && summary.lesson.id !== lesson.id) throw new Error("The attendance result belongs to a different session.");
         attendance = summary.attendance;
         if (pollError) { pollError = false; ctx.notify(""); }
@@ -380,7 +386,13 @@
       if (document.visibilityState === "hidden") {
         if (mic) { cancelRecording("Recording discarded when page left the foreground").catch(() => {}); ctx.notify("Recording stopped and was deleted because this page was hidden. Ask your lecturer for another round.", "error"); }
         else if (uploadAbort) { uploadAbort.abort(); phase = "delivery_error"; }
-      } else { poll(); show(); }
+      } else {
+        poll(); show();
+        if (phase === "retained" && !mic && !actionBusy && local?.manifest && local.normalTail && !autoSent && round?.playback?.state === "completed") {
+          autoSent = true;
+          sendRecording(true);
+        }
+      }
     };
     document.addEventListener("visibilitychange", visibility);
     const pollTimer = setInterval(poll, 2000), displayTimer = setInterval(show, 1000);
@@ -389,7 +401,7 @@
       if (local && !local.manifest && local.ownerTab === tabId) ctx.request(`/api/v2/recordings/${local.id}/cancel`,"POST",{reason:"Recording page ended before a complete local file was retained"},{timeoutMs:8000, keepalive:true}).catch(() => {});
       alive = false; captureEpoch += 1; clearInterval(pollTimer); clearInterval(displayTimer); document.removeEventListener("visibilitychange", visibility);
       if (timeline && !local?.manifest) timeline.cancel().catch(() => {});
-      else if (["session-ended", "session-renewal"].includes(reason) && local) store.remove(local.id).catch(() => {});
+      else if (local && (!local.manifest || ["session-ended", "session-renewal"].includes(reason))) store.remove(local.id).catch(() => {});
       busyAccounts.delete(accountId);
     });
     show(); await poll(); if (active()) show();
@@ -428,7 +440,7 @@
       const soundEnabled = info.enabled && info.configured;
       prepare.hidden = sessionClosed || Boolean(round && round.state !== "closed"); prepare.disabled = actionBusy || !soundEnabled;
       play.hidden = !round || round.state === "closed" || playback !== "unclaimed" || sessionClosed;
-      play.disabled = actionBusy || !soundEnabled || !info.runtime?.available || (round?.state === "prepared" && !ready);
+      play.disabled = actionBusy || !soundEnabled || !info.runtime?.available || info.runtime?.speaker_available === false || (round?.state === "prepared" && !ready);
       close.hidden = !round || round.state === "closed" || sessionClosed; close.disabled = actionBusy;
       const states = { unclaimed: `${ready} of ${students.length} ready`, queued: "Waiting for playback…", playing: "Playing sound…",
         completed: "Sound finished", failed: "Playback failed", uncertain: "Playback unconfirmed" };
@@ -443,8 +455,8 @@
         const capture = live?.recording?.capture || (user.latest_capture_status ? { status: user.latest_capture_status } : null);
         const noSubmittedAudio = sessionClosed && user.submitted_capture_count === 0 && capture?.status !== "verified";
         const recordingLabel = noSubmittedAudio ? "—" : live?.ready && playback === "unclaimed" ? "Ready" :
-          capture ? description(capture) : live?.eligible ? "Recording" : sessionClosed ? "—" : "Waiting";
-        return `${user.student_id}:${user.display_name}:${user.login_name}:${recordingLabel}:${user.attendance}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}:${user.submitted_capture_count}:${user.attempt_count}:${user.armed_in_lesson}:${live?.ready}:${live?.eligible}`;
+          (capture || user.basis === "lecturer") ? description(capture, user) : live?.eligible ? "Recording" : sessionClosed ? "—" : "Waiting";
+        return `${user.student_id}:${user.display_name}:${user.login_name}:${recordingLabel}:${user.attendance}:${user.basis}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}:${user.submitted_capture_count}:${user.attempt_count}:${user.armed_in_lesson}:${live?.ready}:${live?.eligible}`;
       }).join(";")}`;
       if (signature !== lastRosterSignature && !roster.matches?.(":active")) {
         lastRosterSignature = signature;
@@ -455,7 +467,7 @@
           const capture = live?.recording?.capture || (user.latest_capture_status ? { status: user.latest_capture_status } : null);
           const noSubmittedAudio = sessionClosed && user.submitted_capture_count === 0 && capture?.status !== "verified";
           const recordingLabel = noSubmittedAudio ? "—" : live?.ready && playback === "unclaimed" ? "Ready" :
-            capture ? description(capture) : live?.eligible ? "Recording" : sessionClosed ? "—" : "Waiting";
+            (capture || user.basis === "lecturer") ? description(capture, user) : live?.eligible ? "Recording" : sessionClosed ? "—" : "Waiting";
           const status = node("td"), state = user.attendance || "not_submitted";
           status.append(node("span", attendanceLabels[state] || "Unchecked", `status attendance-state-${state}`));
           row.append(node("td", `${user.display_name} (${user.login_name})`), node("td", recordingLabel), status);
