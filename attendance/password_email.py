@@ -27,7 +27,7 @@ class SMTPResetSender:
         message = EmailMessage()
         message["From"] = config.smtp_from
         message["To"] = recipient
-        message["Subject"] = "Your attendance password reset code"
+        message["Subject"] = "Password Reset OTP"
         message.set_content(f"Your password reset code is: {code}\n\n"
                             "It expires in 10 minutes and can be used once.\n"
                             "If you did not request this, ignore this email.")
