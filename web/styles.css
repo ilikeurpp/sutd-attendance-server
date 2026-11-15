@@ -360,9 +360,35 @@
 }
 @supports (-webkit-touch-callout:none){
   @media(hover:none) and (pointer:coarse){
+    .liquid-ui.campus-photo:has(#workspace:not([hidden])){
+      padding-bottom:max(110px,calc(32px + env(safe-area-inset-bottom,0px)));
+    }
     .liquid-ui.campus-photo::before,.liquid-ui.campus-photo::after{
-      top:calc(-1 * max(96px,env(safe-area-inset-top,0px)));
-      height:calc(100lvh + max(96px,env(safe-area-inset-top,0px)) + max(140px,env(safe-area-inset-bottom,0px)));
+      position:absolute;
+      top:calc(-1 * max(120px,env(safe-area-inset-top,0px)));
+      right:calc(-1 * env(safe-area-inset-right,0px));
+      bottom:0;
+      left:calc(-1 * env(safe-area-inset-left,0px));
+      width:auto;
+      height:auto;
+      background-position:var(--campus-position,50% 45%);
+    }
+    .liquid-ui.campus-photo:has(#auth-view:not([hidden])){
+      background-image:var(--campus-image,none);
+      background-size:cover;
+      background-position:var(--campus-position,50% 50%);
+      background-repeat:no-repeat;
+    }
+    .liquid-ui input[type="date"],.liquid-ui input[type="time"]{
+      -webkit-appearance:none;
+      appearance:none;
+      display:block;
+      box-sizing:border-box;
+      width:100%;
+      min-width:0;
+      max-width:100%;
+      line-height:1.25;
+      text-align:left;
     }
   }
 }
@@ -655,9 +681,9 @@ html:has(#workspace:not([hidden])){scrollbar-gutter:stable}
 .session-date-filter{align-items:flex-end;max-width:100%}
 .session-date-filter>div{flex:1 1 180px;width:200px;min-width:0;max-width:100%}
 .session-date-filter label{white-space:nowrap}
-.session-date-filter input{display:block;width:100%;min-width:0;max-width:100%}
+.session-date-filter input{width:100%;min-width:0;max-width:100%}
 .session-date-filter>button{flex:0 0 auto}
-@media(max-width:760px){.session-date-filter{width:100%}.session-date-filter>div{width:auto;flex:1 1 195px}}
+@media(max-width:760px){.session-date-filter{width:100%}.session-date-filter>div{width:auto;flex:1 1 215px}}
 .session-history-flags .attendance-review-badge{margin:0}
 .capture-heading-meta{font-weight:600}
 .capture-heading-badges{justify-content:flex-end}
@@ -723,12 +749,169 @@ html:has(#workspace:not([hidden])){scrollbar-gutter:stable}
 @media(min-width:761px) and (min-height:640px){
   .liquid-ui:has(#auth-view:not([hidden])) main{margin-top:-76px;padding-top:0;padding-bottom:20px;pointer-events:none}
   .liquid-ui:has(#auth-view:not([hidden])) .auth-layout{margin:0 2% 0 auto;pointer-events:auto}
-  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100svh - 48px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100vh - 68px);max-height:calc(100svh - 68px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
 }
 .liquid-ui #login-panel{scrollbar-gutter:auto}
 @media(max-width:760px){
   .liquid-ui .cards{grid-template-columns:1fr}
   .liquid-ui:has(#auth-view:not([hidden])) main{padding-top:4px;padding-bottom:16px}
   .liquid-ui:has(#auth-view:not([hidden])) .auth-layout{margin:0 auto}
-  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100svh - 124px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100vh - 124px);max-height:calc(100svh - 124px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
+}
+
+/* testing3.6 cross-browser UI & responsive fixes */
+html:has(body.liquid-ui),.liquid-ui{background-color:#d4e2dd}
+.liquid-ui .site-header{pointer-events:none}
+.liquid-ui .sutd-identity{pointer-events:auto}
+.liquid-ui .auth-card>[role="tabpanel"]{scrollbar-gutter:auto}
+.liquid-ui #enroll-button{justify-content:center}
+.liquid-ui #reset-email[readonly]{background:rgba(235,244,240,.85);color:#36574e}
+.liquid-ui #reset-password-fields>input:last-of-type{margin-bottom:0}
+.liquid-ui #reset-password-fields>input:last-of-type:has(+.field-error:not([hidden])){margin-bottom:0}
+.liquid-ui dialog.operation-dialog form>div+div{margin-top:18px}
+
+/* Center dialogs in viewport and adapt to iOS/Android virtual keyboard */
+.liquid-ui dialog{
+  position:fixed;
+  inset:0;
+  margin:auto;
+  overflow-x:hidden;
+  overflow-y:auto;
+  max-height:calc(100vh - 36px);
+  max-height:calc(100dvh - 36px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));
+  color:var(--ink);
+}
+.liquid-ui dialog h2,.liquid-ui dialog p{overflow-wrap:anywhere}
+.liquid-ui dialog .actions{flex-wrap:wrap}
+@media(max-width:360px){
+  .liquid-ui dialog .actions{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+  .liquid-ui dialog .actions>button{width:100%}
+}
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .liquid-ui dialog{
+    background:rgba(249,253,251,.88);
+    -webkit-backdrop-filter:blur(18px) saturate(.9) contrast(.92) brightness(.96)!important;
+    backdrop-filter:blur(18px) saturate(.9) contrast(.92) brightness(.96)!important;
+  }
+}
+
+/* Auth tablet/short-height landscape resilience */
+@media(max-width:959px) and (min-width:761px){
+  .liquid-ui:has(#auth-view:not([hidden])) main{margin-top:0;padding-top:16px}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-layout{margin:0 auto}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100vh - 156px);max-height:calc(100svh - 156px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
+}
+@media(max-height:639px){
+  html:has(#auth-view:not([hidden])){height:auto;overflow-y:auto}
+  .liquid-ui:has(#auth-view:not([hidden])){height:auto;min-height:100vh;min-height:100svh;overflow-y:auto}
+  .liquid-ui:has(#auth-view:not([hidden])) .site-header{flex:0 0 auto;height:auto;min-height:76px;padding-block:12px}
+  .liquid-ui:has(#auth-view:not([hidden])) main{margin-top:0;padding-top:8px;padding-bottom:24px;pointer-events:auto}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-layout{margin:0 auto;max-height:none}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:none}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-card>[role="tabpanel"]{overflow-y:visible}
+}
+
+/* Workspace overflow, wrapping, sticky nav & select ellipsis */
+.liquid-ui .workspace-top>div:first-child{min-width:0}
+.liquid-ui .workspace-top h1,.liquid-ui .class-card h3,.liquid-ui .class-card p,.liquid-ui #switch-state{overflow-wrap:anywhere}
+.liquid-ui .class-card .attendance-review-badge{margin-bottom:10px}
+@media(max-width:1000px){
+  .liquid-ui .session-tools{max-width:none}
+  .liquid-ui .workspace-nav{padding:9px;overscroll-behavior-x:contain}
+}
+@media(min-width:761px){
+  .liquid-ui .form-grid>button[type="submit"]:nth-child(even){align-self:start;margin-top:29px}
+}
+.liquid-ui select{
+  padding-right:38px;
+  -webkit-appearance:none;
+  appearance:none;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5L6 6.5L11 1.5' fill='none' stroke='%23234239' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;
+  background-position:right 14px center;
+  background-size:12px 8px;
+}
+@supports (appearance:base-select) and selector(::picker(select)){
+  @media(min-width:761px) and (hover:hover) and (pointer:fine){
+    .liquid-ui select{-webkit-appearance:base-select;appearance:base-select;padding-right:13px;background-image:none}
+    .liquid-ui select::picker-icon{flex:0 0 auto;margin-left:auto}
+    .liquid-ui select selectedcontent,.liquid-ui select>span{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .liquid-ui select::picker(select){box-shadow:0 12px 32px rgba(20,56,42,.16)!important}
+  }
+}
+@media(max-width:760px),(pointer:coarse){
+  .liquid-ui select{
+    display:block;
+    padding-right:38px;
+    -webkit-appearance:none;
+    appearance:none;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5L6 6.5L11 1.5' fill='none' stroke='%23234239' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat:no-repeat;
+    background-position:right 14px center;
+    background-size:12px 8px;
+  }
+}
+
+/* Tables across desktop, tablet (761-1150px) & mobile */
+.liquid-ui .table-wrap{max-width:100%;min-width:0;overflow-x:auto;overscroll-behavior-x:contain}
+.liquid-ui .table-wrap th,.liquid-ui .table-wrap td button{white-space:nowrap}
+.liquid-ui .table-wrap td{overflow-wrap:break-word;word-break:normal}
+.liquid-ui .table-wrap table:has(.person-actions){min-width:860px}
+.liquid-ui .table-wrap table:has(.person-actions) td:not(:first-child):not(.person-actions-cell){white-space:nowrap}
+.liquid-ui .table-wrap table:has(.person-actions) td:first-child{min-width:170px;max-width:260px;overflow-wrap:anywhere}
+.liquid-ui .table-wrap>p.muted{margin:0;padding:18px 20px}
+.liquid-ui .table-wrap td .primary{min-height:34px;padding:7px 12px;font-size:11px;margin:0}
+@media(max-width:1150px){
+  .liquid-ui .table-wrap table{min-width:680px}
+  .liquid-ui .table-wrap table:has(.person-actions){min-width:860px}
+  .liquid-ui .capture-roster table{min-width:540px}
+  .liquid-ui .attendance-history table{min-width:500px}
+}
+@media(max-width:760px){
+  .liquid-ui .table-wrap td{overflow-wrap:break-word;word-break:normal}
+}
+
+/* V1 & V2 capture controls, Safari progress bar & mobile history cards */
+.capture-panel>.actions{justify-content:flex-start}
+.capture-v2 .actions button,.capture-panel>.actions button{text-align:center}
+@media(max-width:760px){
+  .capture-panel>.actions{display:grid;grid-template-columns:1fr}
+  .capture-panel>.actions button{width:100%}
+  .capture-panel>.capture-session-actions>.danger{margin-left:0}
+  .section-heading:has(.capture-heading-badges){flex-wrap:wrap}
+  .capture-heading-badges{justify-content:flex-start}
+}
+.status{white-space:nowrap}
+.capture-v2 progress{
+  -webkit-appearance:none;
+  appearance:none;
+  border:0;
+  border-radius:999px;
+  overflow:hidden;
+  background:rgba(117,151,140,.24);
+}
+.capture-v2 progress::-webkit-progress-bar{background:rgba(117,151,140,.24);border-radius:999px}
+.capture-v2 progress::-webkit-progress-value{background:var(--accent);border-radius:999px}
+.capture-v2 progress::-moz-progress-bar{background:var(--accent);border-radius:999px}
+@media(max-width:600px){
+  .student-history-table tbody td:nth-child(3){justify-self:end}
+  .attendance-history .form-grid input[type="date"]{width:100%;min-width:0;max-width:100%}
+}
+
+/* Touch targets, checkbox radius, info-item alignment, contrast & cursors */
+@media(max-width:760px),(pointer:coarse){
+  .liquid-ui .tabs button{min-height:44px;padding:11px 12px}
+  .liquid-ui .class-card-actions>button{min-height:44px;padding:10px 14px}
+  .liquid-ui .table-wrap td .primary,.liquid-ui .table-wrap td .secondary,.liquid-ui .table-wrap td .ghost{min-height:44px;padding:9px 14px;font-size:12px}
+  .liquid-ui .activity-select-all{min-height:44px;padding:6px 4px}
+  .liquid-ui input.activity-checkbox,.liquid-ui .activity-select-all>input{width:24px;height:24px;min-height:24px;border-radius:6px}
+}
+.liquid-ui input.activity-checkbox,.liquid-ui .activity-select-all>input{border-radius:6px}
+.liquid-ui .info-item>span,.liquid-ui .info-item>strong{padding-inline:0}
+.liquid-ui #role-label,.liquid-ui .class-card>.eyebrow{padding-inline:0}
+.liquid-ui input::placeholder,.liquid-ui textarea::placeholder{color:#4e6660}
+.liquid-ui button:disabled{cursor:not-allowed}
+.liquid-ui [aria-busy="true"] button:disabled{cursor:wait}
+@media(forced-colors:active){
+  .liquid-ui .status{border:1px solid ButtonText}
 }

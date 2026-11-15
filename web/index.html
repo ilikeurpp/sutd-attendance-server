@@ -55,19 +55,19 @@
     </section>
   </main>
 
-  <dialog id="renew-dialog">
-    <form id="renew-form"><h2>Stay signed in</h2><p>Enter your password to continue for another 30 minutes.</p><label for="renew-password">Password</label><input id="renew-password" type="password" autocomplete="current-password" required maxlength="128"><div id="renew-message" class="message" role="status" hidden></div><div class="actions"><button id="renew-cancel" class="secondary" type="button">Cancel</button><button class="primary" type="submit">Continue</button></div></form>
+  <dialog id="renew-dialog" aria-labelledby="renew-dialog-title">
+    <form id="renew-form"><h2 id="renew-dialog-title">Stay signed in</h2><p>Enter your password to continue for another 30 minutes.</p><label for="renew-password">Password</label><input id="renew-password" type="password" autocomplete="current-password" required maxlength="128"><div id="renew-message" class="message" role="alert" aria-live="assertive" hidden></div><div class="actions"><button id="renew-cancel" class="secondary" type="button">Cancel</button><button class="primary" type="submit">Continue</button></div></form>
   </dialog>
-  <dialog id="password-reset-dialog">
+  <dialog id="password-reset-dialog" aria-labelledby="password-reset-dialog-title">
     <form id="password-reset-form">
-      <h2>Reset password</h2>
+      <h2 id="password-reset-dialog-title">Reset password</h2>
       <label for="reset-email">Email</label><input id="reset-email" type="email" inputmode="email" autocomplete="email" required maxlength="254" placeholder="you@example.com" autocapitalize="none" spellcheck="false">
       <fieldset id="reset-password-fields" disabled hidden>
         <label for="reset-code">Email code</label><input id="reset-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required>
         <label for="reset-new-password">New password</label><input id="reset-new-password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>
         <label for="reset-confirm-password">Confirm new password</label><input id="reset-confirm-password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>
       </fieldset>
-      <div id="password-reset-message" class="message" role="status" aria-live="polite" hidden></div>
+      <div id="password-reset-message" class="message" role="alert" aria-live="assertive" hidden></div>
       <div class="actions"><button id="password-reset-cancel" class="secondary" type="button">Cancel</button><button id="reset-send" class="primary" type="submit">Send code</button><button id="reset-complete" class="primary" type="submit" hidden>Reset password</button></div>
       <button id="reset-again" class="ghost" type="button" hidden>Use another email or request a new code</button>
     </form>

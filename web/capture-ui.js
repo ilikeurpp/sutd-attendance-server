@@ -115,7 +115,7 @@
     let closedLiveSession = false;
     const info=await ctx.request("/api/capture/info");if(!ctx.current())return;
     const active=()=>alive && ctx.current() && ctx.account()?.id===accountId;
-    const listen=button("Start recording",startListening,"primary"),cancel=button("Cancel and delete",()=>stopListening(true)),retry=button("Retry sending",sendSealed,"primary"),help=button("Ask for review",requestHelp);
+    const listen=button("Start recording",startListening,"primary"),cancel=button("Cancel and delete",()=>stopListening(true),"secondary danger"),retry=button("Retry sending",sendSealed,"primary"),help=button("Ask for review",requestHelp);
     const back = button("Back to my classes", () => ctx.backToSessions?.());
     ui.controls.append(listen,cancel,retry,help);
     if (ctx.backToSessions) ui.controls.append(back);
@@ -125,7 +125,7 @@
       showHeader(ui, lesson, info);
       ui.attendance.textContent = attendanceLabels[attendance?.attendance] || "Unchecked";
       ui.attendance.className = `status attendance-state-${attendance?.attendance || "not_submitted"}`;
-      back.hidden = Boolean(microphone || sealed || ["permission", "listening", "retaining", "sending"].includes(phase)) || typeof ctx.backToSessions !== "function";
+      back.hidden = Boolean(microphone || (sealed && phase !== "delivery_error") || ["permission", "listening", "retaining", "sending"].includes(phase)) || typeof ctx.backToSessions !== "function";
       if (closedLiveSession) {
         for (const control of [listen, cancel, retry, help]) control.hidden = true;
         showStage(ui, "Session closed", "Waiting for the next session.");
@@ -140,12 +140,13 @@
       }
       if(lesson.state==="closed"){
         listen.hidden=true;cancel.hidden=!microphone;retry.hidden=true;help.hidden=true;
-        showStage(ui, "Session closed");
-        ui.result.textContent="";return;
+        const closedLabel = attendance?.attendance === "review_required" ? "Needs review" : attendance?.attendance === "pending" ? "Pending" : "Session closed";
+        showStage(ui, closedLabel);
+        ui.result.textContent=attendance?.manual_reason === "--" ? "" : attendance?.manual_reason || "";return;
       }
       listen.hidden=Boolean(microphone || sealed || capture) || round?.state!=="prepared" || !info.capture_enabled;listen.disabled=ctx.remaining()<180;
-      cancel.hidden=!microphone;retry.hidden=!sealed || phase==="sending" || (capture && capture.status!=="reserved");
-      help.hidden=!round || Boolean(microphone) || phase==="sending" || capture?.status==="verified" || Boolean(capture?.manual_decision);
+      cancel.hidden=!microphone && !(sealed && phase === "delivery_error");retry.hidden=!sealed || phase==="sending" || (capture && capture.status!=="reserved");
+      help.hidden=!round || Boolean(microphone) || phase==="sending" || capture?.status==="verified" || capture?.status==="manual_help" || Boolean(capture?.manual_decision);
       const states={permission:"Allow microphone access",listening:"Listening…",retaining:"Recording…",sending:"Sending recording…"};
       const waiting = !info.capture_enabled ? "Recording unavailable" : !round ? "Waiting for lecturer" :
         round.state === "prepared" ? "Ready to record" : round.state === "started" ? "Round started" : "Round closed";
@@ -161,6 +162,7 @@
     async function stopListening(report){
       const owned=microphone;microphone=null;if(owned)await owned.stop();
       releaseWakeLock();
+      if(!owned && sealed && report){discard();phase="idle";show();return;}
       if(report && active() && round)try{await ctx.request(`/api/rounds/${round.id}/ready`,"POST",{active:false});}catch(error){ctx.notify(error.message,"error");}
       phase="idle";show();
     }
@@ -268,8 +270,8 @@
     const roster=node("div",undefined,"table-wrap capture-roster");ui.panel.append(roster);
     const prepare=button("Prepare round",prepareRound,"primary"),play=button("Play once",startPlayback,"primary"),close=button("Cancel round",closeRound);
     const back=button("Back to sessions",()=>ctx.backToSessions?.());
-    const exportCsv=button("Export CSV",downloadCsv),counts=node("p","","muted"),footer=node("div",undefined,"actions capture-footer");
-    const closeSession=button("Close session",()=>ctx.closeSession?.(),"danger");
+    const exportCsv=button("Export CSV",downloadCsv),counts=node("p","","muted"),footer=node("div",undefined,"actions capture-session-actions");
+    const closeSession=button("Close session",()=>ctx.closeSession?.(),"secondary danger");
     ui.controls.append(prepare,close,play);
     if (ctx.backToSessions) footer.append(back);
     footer.append(exportCsv);
@@ -309,8 +311,9 @@
         const recording = (latestCapture || user.basis === "lecturer") ? describe(latestCapture, user) : lesson.state === "closed" ? "—" : live?.ready ? "Ready" : live?.eligible ? "Admitted" : "Waiting";
         return `${user.student_id}:${user.display_name}:${user.login_name}:${recording}:${user.attendance}:${user.basis}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}:${user.submitted_capture_count}:${user.attempt_count}:${user.armed_in_lesson}:${live?.ready}:${live?.eligible}`;
       }).join(";")}`;
-      if (signature !== lastRosterSignature && !roster.matches?.(":active")) {
+      if (signature !== lastRosterSignature && !roster.matches?.(":active, :focus-within")) {
         lastRosterSignature = signature;
+        const prevScroll = roster.scrollLeft || 0;
         const table=node("table"),head=node("thead"),header=node("tr"),body=node("tbody");
         ["Student","Recording","Attendance","Action"].forEach(value=>header.append(node("th",value)));head.append(header);table.append(head);
         const nameCounts = new Map();
@@ -320,7 +323,9 @@
           const capture = live?.capture || (user.latest_capture_status ? { status: user.latest_capture_status } : null);
           const latestCapture = lesson.state === "closed" && user.submitted_capture_count === 0 && capture?.status !== "verified" ? null : capture;
           const recording = (latestCapture || user.basis === "lecturer") ? describe(latestCapture, user) : lesson.state === "closed" ? "—" : live?.ready ? "Ready" : live?.eligible ? "Admitted" : "Waiting";
-          recordingCell.append(node("span", recording, `status${live?.ready || latestCapture?.status === "verified" ? " capture-open" : ""}`));
+          const recClass = (live?.ready || latestCapture?.status === "verified" || recording === "Reviewed") ? "status capture-open"
+            : ["Needs review", "Incomplete"].includes(recording) ? "status attendance-state-review_required" : "status capture-hub-offline";
+          recordingCell.append(node("span", recording, recClass));
           attendanceCell.append(node("span", attendanceLabels[user.attendance] || "Unchecked", `status attendance-state-${user.attendance || "not_submitted"}`));
           const studentCell = node("td", user.display_name);
           if (nameCounts.get(user.display_name) > 1) studentCell.append(node("div", user.login_name, "subtle"));
@@ -335,6 +340,7 @@
           body.append(row);
         }
         table.append(body);roster.replaceChildren(rows.length?table:node("p","No students on this roster.","muted"));
+        if (prevScroll) roster.scrollLeft = prevScroll;
       }
     }
     async function prepareRound(){actionBusy=true;show();try{const data=await ctx.request(`/api/lecturer/lessons/${lesson.id}/rounds`,"POST",{});if(active()){round=data.round;await poll();}}catch(error){if(active())ctx.notify(error.message,"error");}finally{actionBusy=false;show();}}
@@ -357,7 +363,7 @@
       finally{if(audio && !source){audio.close().catch(()=>{});audio=null;}actionBusy=false;if(active()){await poll();show();}}
     }
     async function closeRound(){if(!round)return;actionBusy=true;show();try{await ctx.request(`/api/lecturer/rounds/${round.id}/close`,"POST",{reason:"Lecturer closed the current sound round"});await poll();}catch(error){if(active())ctx.notify(error.message,"error");}finally{actionBusy=false;show();}}
-    async function downloadCsv(){try{const bytes=await ctx.request(`/api/lecturer/lessons/${lesson.id}/attendance.csv`,"GET",undefined,{binary:true});if(!active())return;const url=URL.createObjectURL(new Blob([bytes],{type:"text/csv;charset=utf-8"})),link=node("a");link.href=url;link.download=csvDownloadName(lesson);document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(error){if(active())ctx.notify(error.message,"error");}}
+    async function downloadCsv(){try{const bytes=await ctx.request(`/api/lecturer/lessons/${lesson.id}/attendance.csv`,"GET",undefined,{binary:true});if(!active())return;const url=URL.createObjectURL(new Blob([bytes],{type:"text/csv;charset=utf-8"})),link=node("a");link.href=url;link.download=csvDownloadName(lesson);document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}catch(error){if(active())ctx.notify(error.message,"error");}}
 
     async function followClosedSession(nextSession) {
       if (!closedLiveSession) {

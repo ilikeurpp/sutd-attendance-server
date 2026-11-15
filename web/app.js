@@ -19,8 +19,11 @@
   }
   function message(id, text, type = "") {
     const el = $(id);
+    if (!el) return;
     el.textContent = text || "";
     el.className = `message ${type}`;
+    el.setAttribute?.("role", type === "error" ? "alert" : "status");
+    el.setAttribute?.("aria-live", type === "error" ? "assertive" : "polite");
     el.hidden = !text;
   }
   function base64(bytes) {
@@ -227,7 +230,8 @@
     const credential = state.keys.get(loginName) || state.candidates.get(loginName);
     const el = $("key-state");
     el.classList.toggle("ok", Boolean(credential));
-    el.textContent = ""; el.hidden = true;
+    el.textContent = supported ? "" : "Sign-in requires HTTPS and browser storage (IndexedDB).";
+    el.hidden = supported;
     $("login-button").disabled = !supported || !state.csrf;
     $("enroll-button").disabled = !supported || !state.csrf;
     updateSwitchClock();
@@ -241,20 +245,26 @@
     if (clock) clock.hidden = staff;
     const remaining = staff ? 0 : switchRemaining();
     const countdown = `${String(Math.floor(remaining / 60)).padStart(2, "0")}:${String(remaining % 60).padStart(2, "0")}`;
-    $("switch-countdown").textContent = remaining ? countdown : "Available";
-    $("switch-state").hidden = !remaining;
-    $("switch-state").textContent = remaining ? `You can switch accounts in ${countdown}. Current account: ${state.switchLock.login_name}.` : "";
+    const cdEl = $("switch-countdown");
+    const nextCd = remaining ? countdown : "Available";
+    if (cdEl.textContent !== nextCd) cdEl.textContent = nextCd;
+    const swEl = $("switch-state");
+    swEl.hidden = !remaining;
+    const nextSw = remaining ? `You can switch accounts in ${countdown}. Current account: ${state.switchLock.login_name}.` : "";
+    if (swEl.textContent !== nextSw) swEl.textContent = nextSw;
   }
   function setSession(data, authenticated = false) {
     if (authenticated) state.revision += 1;
     const changed = state.user?.id !== data.user.id;
     const expires = data.expires_at || data.session_expires_at;
     const renewed = state.user && !changed && state.expires !== expires;
+    const previousNav = renewed ? state.nav : null;
     if (changed && state.user) clearSession();
-      if (renewed) {
+    if (renewed) {
       state.dispose?.("session-renewal"); state.dispose = null;
       window.AttendanceDraftViews?.cancel();
       window.AttendanceRoundsV2?.clearAccount(state.user.id, state.expires).catch(() => {});
+      document.querySelectorAll("dialog.operation-dialog").forEach(el => { el.close(); el.remove(); });
       state.epoch += 1; viewVersion += 1; state.nav = null;
       for (const [controller, keepalive] of pending) if (!keepalive) controller.abort();
     }
@@ -270,7 +280,7 @@
     $("login-password").value = "";
     if (changed) message("global-message", "");
     updateClock();
-    if (changed || !state.nav) navigation();
+    if (changed || renewed || !state.nav) navigation(previousNav);
   }
   async function bootstrap() {
     const revision = state.revision;
@@ -335,7 +345,10 @@
     const buttons = [...form.querySelectorAll("button")];
     buttons.forEach(button => { button.disabled = true; });
     try { await action(); }
-    catch (error) { message(errorID, error.message, "error"); }
+    catch (error) {
+      message(errorID, error.message, "error");
+      if (errorID === "global-message") $(errorID)?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    }
     finally { buttons.forEach(button => { button.disabled = false; }); }
   }
   async function signCapture(challenge) {
@@ -391,34 +404,60 @@
   }
   function formData(form) { return Object.fromEntries(new FormData(form).entries()); }
   function operation(title, specs, submit, onResult, infoNodes = []) {
-    const dialog = node("dialog", null, "operation-dialog"); const form = node("form"); const error = node("div", null, "message error"); error.hidden = true;
-    form.append(node("h2", title));
+    const trigger = document.activeElement;
+    const dialog = node("dialog", null, "operation-dialog"), form = node("form"), error = node("div", null, "message error");
+    const titleEl = node("h2", title);
+    titleEl.id = `op-title-${Math.random().toString(36).slice(2, 9)}`;
+    dialog.setAttribute("aria-labelledby", titleEl.id);
+    dialog.setAttribute("aria-label", title);
+    error.setAttribute("role", "alert"); error.setAttribute("aria-live", "assertive"); error.hidden = true;
+    form.append(titleEl);
     const extra = Array.isArray(infoNodes) ? infoNodes : [infoNodes].filter(Boolean);
     if (extra.length) form.append(...extra);
     specs.forEach(spec => field(form, spec.label, spec.name, spec.type, spec.choices, spec.initial));
-    const controls = node("div", null, "actions"); controls.append(button("Cancel", () => dialog.close()), node("button", "Confirm", "primary")); controls.lastChild.type = "submit";
+    const controls = node("div", null, "actions"), cancel = button("Cancel", () => dialog.close()), confirm = node("button", "Confirm", "primary");
+    confirm.type = "submit"; controls.append(cancel, confirm);
     form.append(error, controls); dialog.append(form); document.body.append(dialog);
-    dialog.addEventListener("close", () => { form.reset(); dialog.remove(); });
+    dialog.addEventListener("close", () => { form.reset(); dialog.remove(); if (trigger?.isConnected && document.activeElement === document.body) trigger.focus?.(); });
+    let submitting = false;
     form.addEventListener("submit", async event => {
-      event.preventDefault(); const epoch = state.epoch; controls.querySelectorAll("button").forEach(el => { el.disabled = true; });
-      try { const result = await submit(formData(form)); if (epoch !== state.epoch) return; dialog.close(); if (onResult) await onResult(result); }
-      catch (err) { error.textContent = err.message; error.hidden = false; }
-      finally { controls.querySelectorAll("button").forEach(el => { el.disabled = false; }); }
+      event.preventDefault();
+      if (submitting || !dialog.open || !dialog.isConnected) return;
+      const epoch = state.epoch; submitting = true; error.hidden = true; confirm.disabled = true;
+      let failed = false;
+      try {
+        const result = await submit(formData(form));
+        if (epoch !== state.epoch || !dialog.open) return;
+        dialog.close();
+        if (onResult) {
+          try { await onResult(result); }
+          catch (err) { message("global-message", err.message, "error"); $("global-message")?.scrollIntoView?.({ block: "nearest", behavior: "smooth" }); }
+        }
+      } catch (err) {
+        if (epoch === state.epoch && dialog.open) { error.textContent = err.message; error.hidden = false; failed = true; }
+      } finally {
+        submitting = false;
+        if (dialog.open) { confirm.disabled = false; if (failed) confirm.focus(); }
+      }
     }); dialog.showModal();
   }
   function invitation(data) {
     if (!data?.invitation) return;
+    const host = $("workspace-content");
+    host.querySelectorAll(".token-box").forEach(el => el.remove());
     const box = node("div", null, "token-box"); const token = data.invitation;
     box.append(node("strong", `Access invitation for ${token.login_name}`), node("p", "Share this invitation with the account holder during access setup. It can be used once."), node("code", token.token));
     box.append(button("Copy invitation", async () => { try { await navigator.clipboard.writeText(token.token); message("global-message", "Invitation copied.", "success"); } catch { message("global-message", "Select the invitation above and copy it."); } }));
-    $("workspace-content").prepend(box);
+    host.prepend(box);
+    box.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
   }
   const reason = { name: "reason", label: "Reason for this change", type: "textarea" };
-  function navigation() {
+  function navigation(preferredView = null) {
     const choices = state.user.role === "admin" ? [["people", "People", people], ["classes", "Classes", classes], ["audit", "Activity", audit], ["profile", "Your account", profile]] : state.user.role === "lecturer" ? [["sessions", "Class sessions", teacherSessions], ["roster", "Class roster", teacherRoster], ["profile", "Your account", profile]] : [["sessions", "My classes", studentSessions], ["profile", "Your account", profile]];
     $("role-navigation").replaceChildren();
     for (const [id, label, render] of choices) { const el = button(label, () => openView(id, render), ""); el.dataset.view = id; $("role-navigation").append(el); }
-    openView(choices[0][0], choices[0][2]);
+    const target = choices.find(([id]) => id === preferredView) || choices[0];
+    openView(target[0], target[2]);
   }
   async function openView(id, render) {
     state.dispose?.("view-change"); state.dispose = null;
@@ -567,7 +606,7 @@
           active: activate,
           reason: activate ? "Administrator confirmed account reactivation" : "Administrator confirmed account deactivation",
         });
-        if (!valid()) { dialog.close(); return; }
+        if (!valid() || !dialog.open) { dialog.close(); return; }
         dialog.close(); await openView("people", people);
       } catch (err) {
         if (valid() && dialog.open) { error.textContent = err.message; error.hidden = false; failed = true; }
@@ -609,12 +648,17 @@
     const lecturers = accounts.users.filter(user => user.role === "lecturer" && user.active);
     const content = $("workspace-content"); content.replaceChildren(heading("Classes", "Assign lecturers and manage student rosters.", () => openView("classes", classes)));
     const cards = node("div", null, "cards");
+    const activeIds = new Set(lecturers.map(user => user.id));
     for (const item of data.classes) {
       const card = node("div", null, "class-card"), cardActions = node("div", null, "class-card-actions");
       card.append(node("span", "CLASS", "eyebrow"), node("h3", item.name), node("p", `Lecturer: ${item.lecturer_name}`));
+      const lecturerChoices = lecturers.map(user => ({ value: user.id, label: user.display_name }));
+      if (item.lecturer_id && !activeIds.has(item.lecturer_id)) {
+        lecturerChoices.unshift({ value: item.lecturer_id, label: `${item.lecturer_name || "Current lecturer"} (inactive)` });
+      }
       cardActions.append(
         button("Manage roster", () => openView("classes", value => adminRoster(value, item))),
-        button("Change lecturer", () => operation(`Lecturer for ${item.name}`, [{ name: "lecturer_id", label: "Lecturer", type: "select", choices: lecturers.map(user => ({ value: user.id, label: user.display_name })), initial: item.lecturer_id }, reason], body => request(`/api/admin/classes/${item.id}/lecturer`, "PUT", body), () => openView("classes", classes))),
+        button("Change lecturer", () => operation(`Lecturer for ${item.name}`, [{ name: "lecturer_id", label: "Lecturer", type: "select", choices: lecturerChoices, initial: item.lecturer_id }, reason], body => request(`/api/admin/classes/${item.id}/lecturer`, "PUT", body), () => openView("classes", classes))),
         button("Delete class", () => operation(`Delete ${item.name}`, [reason], body => request(`/api/admin/classes/${item.id}`, "DELETE", body), async () => { await openView("classes", classes); message("global-message", "Class deleted.", "success"); }), "secondary danger")
       );
       card.append(cardActions);
@@ -687,7 +731,7 @@
         const path = throughId === null ? deleted ? "restore" : "delete" : "delete-all";
         const body = throughId === null ? { event_ids: ids } : { through_id: throughId };
         const result = await request(`/api/admin/audit/${path}`, "POST", body);
-        if (!valid()) { dialog.close(); return; }
+        if (!valid() || !dialog.open) { dialog.close(); return; }
         dialog.close(); await openView("audit", value => audit(value, deleted));
         if (state.user?.id === actorId && state.epoch === epoch && state.nav === "audit") {
           const count = deleted ? result.restored_count : result.deleted_count;
@@ -764,12 +808,13 @@
         closed.push({ lesson, row: [day, sessionLabel, lesson.class_name, flags, button("View", open)] });
         continue;
       }
-      const card = node("div", null, "class-card");
+      const card = node("div", null, "class-card"), cardActions = node("div", null, "class-card-actions");
       const cardTitle = distinctTitle(lesson) ? lesson.title : (lesson.class_name || lesson.title);
       const cardMeta = distinctTitle(lesson) ? [lesson.class_name, day].filter(Boolean).join(" · ") : [day, clock].filter(Boolean).join(" · ");
       card.append(node("span", "Open", "status capture-open"), node("h3", cardTitle), node("p", cardMeta), badge);
-      card.append(button("Attendance sound", open), button("Close session", () => operation(`Close ${lesson.class_name || lesson.title}`, [reason],
-        body => request(`/api/lecturer/lessons/${lesson.id}/close`, "POST", body), () => openView("sessions", teacherSessions))));
+      cardActions.append(button("Attendance sound", open), button("Close session", () => operation(`Close ${lesson.class_name || lesson.title}`, [reason],
+        body => request(`/api/lecturer/lessons/${lesson.id}/close`, "POST", body), () => openView("sessions", teacherSessions)), "secondary danger"));
+      card.append(cardActions);
       cards.append(card);
     }
     if (reviewCounts.size) {
@@ -795,24 +840,15 @@
     if (!classesData.classes.length) panel.append(node("p", "No assigned classes.", "muted"));
     else {
       const form = node("form", null, "form-grid");
-      const classInput = field(form, "Class", "class_name", "text", undefined, classesData.classes.length === 1 ? classesData.classes[0].name : "");
-      classInput.placeholder = "Type or choose an assigned class";
-      classInput.autocomplete = "off";
-      const listId = `${classInput.id}-list`, datalist = node("datalist");
-      datalist.id = listId;
-      classesData.classes.forEach(item => { const option = node("option"); option.value = item.name; datalist.append(option); });
-      classInput.setAttribute("list", listId);
-      (classInput.parentElement || form).append(datalist);
+      const classSelect = field(form, "Class", "class_id", "select", classesData.classes.map(item => ({ value: item.id, label: item.name })), classesData.classes[0].id);
       const submit = node("button", "Open session", "primary"); submit.type = "submit"; form.append(submit);
       panel.append(form);
       form.addEventListener("submit", event => {
         event.preventDefault();
         busy(form, async () => {
-          const rawName = classInput.value.trim().replace(/\s+/g, " ");
-          if (!rawName) { classInput.value = ""; classInput.reportValidity?.(); return; }
-          const matches = classesData.classes.filter(item => item.name.trim().replace(/\s+/g, " ").toLowerCase() === rawName.toLowerCase());
-          const matched = matches.length === 1 ? matches[0] : null;
-          await request("/api/lecturer/lessons", "POST", matched ? { class_id: matched.id, class_name: matched.name } : { class_name: rawName });
+          const matched = classesData.classes.find(item => item.id === classSelect.value);
+          if (!matched) { classSelect.reportValidity?.(); return; }
+          await request("/api/lecturer/lessons", "POST", { class_id: matched.id, class_name: matched.name });
           if (current(version)) await openView("sessions", teacherSessions);
         });
       });
@@ -867,7 +903,7 @@
       card.append(node("span", "Open", "status capture-open"), node("h3", cardTitle), node("p", cardMeta), join);
       cards.append(card);
     }
-    if (data.lessons.length) content.append(cards);
+    content.append(data.lessons.length ? cards : empty("No open sessions", "Open sessions from your lecturers will appear here."));
 
     const panel = node("section", null, "panel attendance-history"), filters = node("form", null, "form-grid");
     const from = field(filters, "From date", "start_date", "date"), to = field(filters, "To date", "end_date", "date");
@@ -887,7 +923,7 @@
       else if (attendance.can_request_review) {
         const applyResult = async result => {
           if (current(version)) {
-            status.hidden = false; status.textContent = "Review requested.";
+            status.hidden = false; status.className = "message success"; status.textContent = "Review requested.";
             if (cell.isConnected) reviewState(cell, lesson, result.attendance);
             if (filter.disabled || !cell.isConnected) await loadHistory();
           }
@@ -924,21 +960,22 @@
     async function loadHistory() {
       const token = ++revision;
       if (from.value && to.value && from.value > to.value) {
-        filter.disabled = false; status.hidden = false; status.textContent = "Choose an end date on or after the start date."; return;
+        filter.disabled = false; status.hidden = false; status.className = "message error"; status.textContent = "Choose an end date on or after the start date."; return;
       }
       const query = new URLSearchParams();
       if (from.value) query.set("start_date", from.value);
       if (to.value) query.set("end_date", to.value);
-      filter.disabled = true; status.hidden = false; status.textContent = "Loading attendance…";
+      filter.disabled = true; status.hidden = false; status.className = "muted"; status.textContent = "Loading attendance…";
       try {
         const fresh = await request(query.size ? `/api/me/attendance-history?${query}` : "/api/me/attendance-history");
         if (current(version) && token === revision) {
           renderHistory(fresh.entries);
+          status.className = "muted";
           status.hidden = !fresh.truncated;
           status.textContent = fresh.truncated ? "Showing the most recent sessions. Choose a date range to see older sessions." : "";
         }
       } catch (error) {
-        if (current(version) && token === revision) status.textContent = error.message;
+        if (current(version) && token === revision) { status.className = "message error"; status.textContent = error.message; }
       } finally { if (current(version) && token === revision) filter.disabled = false; }
     }
     filters.addEventListener("submit", event => { event.preventDefault(); loadHistory(); });
@@ -980,7 +1017,7 @@
           emailForm.reset(); clearSession(); $("login-name").value = canonicalEmail; notifyTabs("authentication");
           if (await bootstrap() !== false) message("auth-message", "Email changed. Sign in with your new email.", "success");
         } else if (valid()) { emailPassword.value = ""; message("global-message", "Your email is unchanged.", "success"); }
-      } catch (error) { if (valid()) message("global-message", error.message, "error"); }
+      } catch (error) { if (valid()) { message("global-message", error.message, "error"); $("global-message")?.scrollIntoView?.({ block: "nearest", behavior: "smooth" }); } }
       finally { changingEmail = false; if (valid() && emailForm.isConnected) emailSubmit.disabled = !emailEnabled; }
     });
     const passwordPanel = node("div", null, "panel account-password-panel"); passwordPanel.append(node("h3", "Change password"));
@@ -994,10 +1031,18 @@
     for (const input of form.querySelectorAll("input,button")) input.disabled = !enabled;
     if (!enabled) passwordPanel.append(node("p", "Password changes are unavailable right now.", "muted"));
     content.append(passwordPanel);
+    const clearMismatch = () => confirmation.setCustomValidity?.("");
+    newPassword.addEventListener?.("input", clearMismatch);
+    confirmation.addEventListener?.("input", clearMismatch);
     form.addEventListener("submit", event => {
       event.preventDefault(); busy(form, async () => {
         if (!current(version) || !enabled) return;
-        if (newPassword.value !== confirmation.value) { confirmation.focus(); throw new Error("The new passwords do not match."); }
+        if (newPassword.value !== confirmation.value) {
+          confirmation.setCustomValidity?.("The new passwords do not match.");
+          confirmation.reportValidity?.();
+          confirmation.focus();
+          throw new Error("The new passwords do not match.");
+        }
         if (await window.AttendanceRoundsV2?.hasPendingWork(state.user.id)) throw new Error("Send or cancel your saved recording before changing your password.");
         if (!current(version)) return;
         await request("/api/me/password", "POST", { current_password: oldPassword.value, new_password: newPassword.value });
@@ -1055,6 +1100,15 @@
 
   $("login-tab").addEventListener("click", () => tabs("login"));
   $("enroll-tab").addEventListener("click", () => tabs("enroll"));
+  for (const [id, target] of [["login-tab", "enroll"], ["enroll-tab", "login"]]) {
+    $(id).addEventListener("keydown", event => {
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        tabs(target);
+        $(target === "login" ? "login-tab" : "enroll-tab").focus();
+      }
+    });
+  }
   $("login-form").addEventListener("submit", event => { event.preventDefault(); message("auth-message", ""); busy(event.currentTarget, async () => { const result = await authenticate($("login-name").value.trim(), $("login-password").value); setSession(result, true); notifyTabs("authentication"); }, "auth-message"); });
   $("enroll-form").addEventListener("submit", event => {
     event.preventDefault(); message("auth-message", ""); busy(event.currentTarget, async () => {
@@ -1194,10 +1248,12 @@
     const visible = field => field.isConnected && field.willValidate && !field.closest("[hidden]") && (!field.closest("dialog") || field.closest("dialog").open);
     function wording(field) {
       const validity = field.validity;
+      if (validity.customError && field.validationMessage) return field.validationMessage;
       if (validity.valueMissing) {
         if (["login-name", "enroll-name", "reset-email"].includes(field.id)) return "Enter your email address.";
         if (["login-password", "enroll-password", "renew-password"].includes(field.id)) return "Enter your password.";
         if (field.id === "enroll-token") return "Enter the invitation code.";
+        if (field.id === "reset-code") return "Enter the 6-digit code from your email.";
         if (field.tagName === "SELECT") return "Choose an option.";
         if (field.name === "reason") return "Enter a reason.";
         if (field.name === "password") return "Enter a password.";
@@ -1211,7 +1267,7 @@
       if (validity.rangeUnderflow) return `Enter a value of at least ${field.min}.`;
       if (validity.rangeOverflow) return `Enter a value of at most ${field.max}.`;
       if (validity.badInput || validity.stepMismatch) return "Enter a valid value.";
-      if (validity.patternMismatch) return "Use the requested format.";
+      if (validity.patternMismatch) return field.id === "reset-code" ? "Enter the 6-digit code from your email." : "Use the requested format.";
       return "Check this value.";
     }
     function clear(field) {
@@ -1234,6 +1290,7 @@
         const message = doc.createElement("p");
         do { message.id = `field-error-${++nextId}`; } while (doc.getElementById(message.id));
         message.className = "field-error";
+        message.setAttribute("role", "alert");
         field.insertAdjacentElement("afterend", message);
         record = { message, active: false, previousInvalid: null };
         feedback.set(field, record);
@@ -1293,7 +1350,7 @@
       if (!active) return;
       const element = active.element;
       for (const [name, value] of [["--touch-x", "0px"], ["--touch-y", "0px"], ["--touch-scale-x", "1"], ["--touch-scale-y", "1"], ["--touch-rotate", "0deg"], ["--touch-glow", "0"]]) element.style.setProperty(name, value);
-      element.classList.remove("touch-engaged");
+      element.classList.remove("touch-feedback", "touch-engaged");
       active = null;
     }
     function paint() {
@@ -1319,7 +1376,7 @@
       if (!target?.closest || target.closest("input, textarea, select, option, label, a, summary, details, [contenteditable]")) return;
       const button = target.closest("button");
       if (button?.matches(":disabled")) return;
-      const element = button || target.closest(".auth-card, .workspace-top, .workspace-nav, .panel, .class-card, .table-wrap, dialog");
+      const element = button || target.closest(".auth-card, .workspace-top, .panel, .class-card");
       if (!element || !element.isConnected) return;
       const rect = element.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
@@ -1374,6 +1431,7 @@
       run.finish = () => {
         if (run.closed || !isCurrent()) { restore(false); return Promise.resolve(false); }
         run.phase = "entering";
+        host.style.minHeight = prior.height;
         host.classList.remove("view-leaving");
         if (reduced?.matches || doc.visibilityState === "hidden") { restore(true); return Promise.resolve(true); }
         host.classList.add("view-entering");

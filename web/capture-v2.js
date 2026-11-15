@@ -109,7 +109,11 @@
           if (data.lesson && data.lesson.id !== lesson.id) throw new Error("The attendance result belongs to a different session.");
           if (pollError) { pollError = false; ctx.notify(""); }
           showAttendance(ui, data.attendance);
-          if (data.attendance.attendance === "present") showStage(ui, "Complete", "complete");
+          const att = data.attendance.attendance;
+          if (att === "present") showStage(ui, "Complete", "complete");
+          else if (!followCurrentSession && att === "absent") showStage(ui, "Absent");
+          else if (!followCurrentSession && att === "review_required") showStage(ui, "Needs review");
+          else if (!followCurrentSession && att === "pending") showStage(ui, "Pending");
           else showStage(ui, followCurrentSession ? "Sound attendance unavailable" : "Session closed");
           setText(ui.result, data.attendance.manual_reason && data.attendance.manual_reason !== "--" ? data.attendance.manual_reason : "");
         } catch (error) {
@@ -174,13 +178,14 @@
       start.hidden = !round || round.state !== "prepared" || capturing || actionBusy || (pending && local?.state !== "reserving") || accepted(recording) || lesson.state === "closed";
       if (recording && !cancelledInPrepared && (!local || local.id !== recording.id)) start.hidden = true;
       if (local && local.ownerTab !== tabId && !local.manifest && local.state !== "reserving") start.hidden = true;
-      start.textContent = local?.state === "reserving" ? "Retry recording setup" : "Start recording";
+      setText(start, local?.state === "reserving" ? "Retry recording setup" : "Start recording");
       start.disabled = ctx.remaining() < (info.limits?.session_required_at_arm_seconds ?? 600);
-      stop.hidden = !capturing || round?.state === "prepared"; discard.hidden = !local && !capturing;
+      stop.hidden = !capturing || round?.state === "prepared"; stop.disabled = actionBusy || !timeline;
+      discard.hidden = !local && !capturing;
       discard.disabled = phase === "discarding";
       send.hidden = !hasFile() || capturing || actionBusy || accepted(recording);
       send.disabled = round?.playback?.state !== "completed" || !Number.isFinite(round?.playback?.finished_at) || now() >= (recording?.upload_deadline ?? local?.uploadDeadline ?? 0);
-      send.textContent = phase === "delivery_error" ? "Retry sending" : "Send recording";
+      setText(send, phase === "delivery_error" ? "Retry sending" : "Send recording");
       const settled = !capturing && phase !== "uploading";
       const complete = settled && attendance?.attendance === "present";
       const processing = settled && (attendance?.attendance === "pending" || ["queued", "processing"].includes(recording?.state));
@@ -192,7 +197,7 @@
       showAttendance(ui, attendance);
       const labels = { reserving: "Preparing recording…", permission: "Allow microphone access", recording: "Recording…", tail: "Finishing recording…",
         freezing: "Saving recording…", uploading: "Sending recording…", retained: "Recording saved", hard_limit: "Recording limit reached",
-        stopped_early: "Stopped early", delivery_error: "Recording saved", discarding: "Deleting recording…" };
+        stopped_early: "Stopped early", delivery_error: "Upload failed", discarding: "Deleting recording…" };
       const label = complete ? "Complete" : needsReview ? "Needs review" : processing ? "Processing recording…" :
         settled && attendance?.attendance === "absent" ? "Absent" : labels[phase] || (accepted(recording) ? "Recording received" :
           round?.state === "closed" ? "Round closed" : recording && !cancelledInPrepared && !local ? "Recording already exists" :
@@ -200,15 +205,17 @@
       showStage(ui, label, complete ? "complete" : processing || phase === "uploading" ? "loading" : "");
       const manualReason = settled && attendance?.manual_reason;
       setText(ui.result, manualReason && manualReason !== "--" ? manualReason : complete ? "Attendance recorded" : "");
-      ui.progress.hidden = !capturing && phase !== "uploading";
+      const showCaptureBar = (capturing && ["recording", "tail"].includes(phase)) || phase === "uploading";
+      ui.progress.hidden = !showCaptureBar;
       ui.progressLabel.hidden = ui.progress.hidden;
-      if (phase !== "uploading") {
+      if (phase !== "uploading" && showCaptureBar) {
         const samples = timeline?.total ?? local?.sampleCount ?? 0, rate = local?.sampleRate || recording?.sample_rate || 48000;
         ui.progress.max = 330; ui.progress.value = samples / rate;
-        setText(ui.progressLabel, capturing ? `${time(samples / rate)} / 05:30` : "");
+        setText(ui.progressLabel, `${time(samples / rate)} / 05:30`);
       }
       let detail = "";
       if (capturing || phase === "uploading") detail = "Keep this page open and visible.";
+      else if (phase === "delivery_error") detail = "Your recording is saved. Choose Retry sending.";
       else if (!start.hidden && start.disabled) detail = "Renew your sign-in before recording.";
       else if (hasFile() && !local.normalTail) detail = "Send after playback. Your lecturer may need to review this recording.";
       else if (hasFile()) detail = "Keep this page open until your recording is sent.";
@@ -329,7 +336,10 @@
       if (automatic && !local.normalTail) return;
       if (round?.playback?.state !== "completed" || !Number.isFinite(round.playback.finished_at)) { ctx.notify("Wait until the classroom sound has finished before sending. Your recording is still saved on this browser.", "error"); return; }
       const epoch = captureEpoch, controller = new AbortController();
-      actionBusy = true; phase = "uploading"; uploadAbort = controller; show();
+      actionBusy = true; phase = "uploading"; uploadAbort = controller;
+      ui.progress.value = 0; ui.progress.max = Math.max(1, (local.sampleCount || 1) * 2 + 44);
+      setText(ui.progressLabel, "Preparing upload…");
+      show();
       try {
         const uploading = new E.SequentialUpload(store, { ...ctx, current: () => active() && epoch === captureEpoch && document.visibilityState !== "hidden" && !controller.signal.aborted,
           request: (path, method, body, options = {}) => ctx.request(path, method, body, { ...options, signal: controller.signal }) }, local,
@@ -417,7 +427,7 @@
   async function teacher(ctx, lesson, info) {
     const ui = shell(ctx, lesson, false, info), accountId = ctx.account().id, tracker = new E.RoundTracker();
     const followCurrentSession = lesson.state === "open";
-    let alive = true, round = null, students = [], attendance = null, pollBusy = false, actionBusy = false, mutationVersion = 0, closedLiveSession = false;
+    let alive = true, loaded = false, round = null, students = [], attendance = null, pollBusy = false, actionBusy = false, mutationVersion = 0, closedLiveSession = false;
     let lastRosterSignature = "", pollError = false;
     const active = () => alive && ctx.current() && ctx.account()?.id === accountId;
     const prepare = button("Prepare round", prepareRound, "primary");
@@ -427,9 +437,10 @@
     const csv = button("Export CSV", exportCsv);
     const closeSession = button("Close session", () => ctx.closeSession(), "secondary danger");
     const roster = node("div", undefined, "table-wrap capture-roster");
+    const counts = node("p", "", "muted");
     const sessionActions = node("div", undefined, "actions capture-session-actions");
     ui.controls.append(prepare, close, play); sessionActions.append(back, csv, closeSession);
-    ui.panel.append(roster, sessionActions); ui.progress.hidden = ui.progressLabel.hidden = true;
+    ui.panel.append(roster, counts, sessionActions); ui.progress.hidden = ui.progressLabel.hidden = true;
     function show() {
       if (!active()) return;
       showHeader(ui, lesson, info);
@@ -440,8 +451,14 @@
         lastRosterSignature = "";
         prepare.hidden = play.hidden = close.hidden = true;
         showStage(ui, "Session closed"); setText(ui.detail, ""); ui.detail.hidden = true;
-        setText(ui.result, "");
+        setText(ui.result, ""); setText(counts, "");
         roster.replaceChildren(); return;
+      }
+      if (!loaded) {
+        prepare.hidden = play.hidden = close.hidden = true;
+        showStage(ui, "Checking the round…", "loading");
+        setText(ui.detail, ""); ui.detail.hidden = true;
+        return;
       }
       const playback = round?.playback?.state || "unclaimed", ready = students.filter(user => user.ready).length;
       const soundEnabled = info.enabled && info.configured;
@@ -454,8 +471,16 @@
       const stage = sessionClosed ? "Session closed" : !soundEnabled ? "Sound attendance unavailable" :
         !round ? "No round prepared" : round.state === "closed" ? "Round closed" : states[playback] || "Checking the round…";
       showStage(ui, stage, !sessionClosed && ["queued", "playing"].includes(playback) ? "loading" : "");
-      const detail = !sessionClosed && ["failed", "uncertain"].includes(playback) ? "Cancel this round before trying again." : "";
+      let detail = "";
+      if (!sessionClosed && ["failed", "uncertain"].includes(playback)) detail = "Cancel this round before trying again.";
+      else if (!play.hidden && play.disabled && !actionBusy && soundEnabled) {
+        if (!info.runtime?.available) detail = "Pi worker is offline.";
+        else if (info.runtime?.speaker_available === false) detail = "No Pi speaker detected.";
+        else if (round?.state === "prepared" && !ready) detail = "Waiting for at least one ready student.";
+      }
       setText(ui.detail, detail); ui.detail.hidden = !detail;
+      const totals = attendance?.counts;
+      setText(counts, totals ? `${totals.present} present · ${totals.absent} absent · ${totals.pending} pending · ${totals.review_required} need review · ${totals.not_submitted} unchecked` : "");
       const rows = attendance?.students || students.map(user => ({ student_id: user.id, login_name: user.login_name, display_name: user.display_name, attendance: "not_submitted" }));
       const signature = `${sessionClosed ? 1 : 0}:${rows.map(user => {
         const live = students.find(value => value.id === user.student_id);
@@ -465,8 +490,9 @@
           (capture || user.basis === "lecturer") ? description(capture, user) : live?.eligible ? "Recording" : sessionClosed ? "—" : "Waiting";
         return `${user.student_id}:${user.display_name}:${user.login_name}:${recordingLabel}:${user.attendance}:${user.basis}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}:${user.submitted_capture_count}:${user.attempt_count}:${user.armed_in_lesson}:${live?.ready}:${live?.eligible}`;
       }).join(";")}`;
-      if (signature !== lastRosterSignature && !roster.matches?.(":active")) {
+      if (signature !== lastRosterSignature && !roster.matches?.(":active, :focus-within")) {
         lastRosterSignature = signature;
+        const prevScroll = roster.scrollLeft || 0;
         const table = node("table"), head = node("thead"), tr = node("tr"), body = node("tbody");
         ["Student", "Recording", "Attendance", "Action"].forEach(label => tr.append(node("th", label))); head.append(tr); table.append(head);
         for (const user of rows) {
@@ -486,6 +512,7 @@
           row.append(review); body.append(row);
         }
         table.append(body); roster.replaceChildren(rows.length ? table : node("p", "No students are on the class roster.", "muted"));
+        if (prevScroll) roster.scrollLeft = prevScroll;
       }
     }
     async function prepareRound() { if (!active() || actionBusy) return; mutationVersion += 1; actionBusy = true; show(); try { const data = await ctx.request(`/api/v2/lecturer/lessons/${lesson.id}/rounds`, "POST", {}); if (active()) { round = tracker.update(data.round); await poll(); } } catch (error) { if (active()) ctx.notify(error.message, "error"); } finally { actionBusy = false; if (active()) show(); } }
@@ -500,7 +527,7 @@
       finally { actionBusy = false; if (active()) { await poll(); show(); } }
     }
     async function closeRound() { if (!active() || !round || actionBusy) return; mutationVersion += 1; actionBusy = true; show(); try { await ctx.request(`/api/v2/lecturer/rounds/${round.id}/close`, "POST", { reason: "Lecturer explicitly cancelled the V2 round; this is not normal playback completion" }); if (active()) await poll(); } catch (error) { if (active()) ctx.notify(error.message, "error"); } finally { actionBusy = false; if (active()) show(); } }
-    async function exportCsv() { try { const bytes = await ctx.request(`/api/lecturer/lessons/${lesson.id}/attendance.csv`, "GET", undefined, { binary: true }); if (!active()) return; const url = URL.createObjectURL(new Blob([bytes], { type: "text/csv;charset=utf-8" })), link = node("a"); link.href = url; link.download = csvDownloadName(lesson); document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); } catch (error) { if (active()) ctx.notify(error.message, "error"); } }
+    async function exportCsv() { try { const bytes = await ctx.request(`/api/lecturer/lessons/${lesson.id}/attendance.csv`, "GET", undefined, { binary: true }); if (!active()) return; const url = URL.createObjectURL(new Blob([bytes], { type: "text/csv;charset=utf-8" })), link = node("a"); link.href = url; link.download = csvDownloadName(lesson); document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000); } catch (error) { if (active()) ctx.notify(error.message, "error"); } }
     async function poll() {
       if (!active() || pollBusy) return; pollBusy = true;
       const version = mutationVersion, valid = () => active() && version === mutationVersion;
@@ -510,7 +537,7 @@
           const current = await ctx.request(`/api/v2/lecturer/lessons/${lesson.id}/round`, "GET", undefined, { timeoutMs: 8000 }); if (!valid()) return;
           const nextSession = refreshSessionContext(lesson, current);
           if (lesson.state === "closed") {
-            closedLiveSession = true; students = []; attendance = null; show();
+            closedLiveSession = true; loaded = true; students = []; attendance = null; show();
             if (nextSession && ctx.openSession) await ctx.openSession(nextSession);
             return;
           }
@@ -521,9 +548,9 @@
         const summary = await ctx.request(`/api/lecturer/lessons/${lesson.id}/attendance`, "GET", undefined, { timeoutMs: 8000 }); if (valid()) {
           if (summary.lesson?.id !== lesson.id) throw new Error("The attendance result belongs to a different session.");
           if (pollError) { pollError = false; ctx.notify(""); }
-          attendance = summary; show();
+          loaded = true; attendance = summary; show();
         }
-      } catch (error) { pollError = true; if (valid()) ctx.notify(error.message, "error"); } finally { pollBusy = false; }
+      } catch (error) { loaded = true; pollError = true; if (valid()) ctx.notify(error.message, "error"); } finally { pollBusy = false; }
     }
     const timer = setInterval(poll, 2000);
     ctx.dispose(() => { alive = false; clearInterval(timer); });
