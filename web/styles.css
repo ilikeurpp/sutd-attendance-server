@@ -346,6 +346,7 @@
 .liquid-ui .auth-card.auth-height-changing{transition:height .20s cubic-bezier(.2,.75,.2,1)}
 .liquid-ui .auth-panel-entering{animation:auth-panel-arrive .16s ease both}
 @keyframes auth-panel-arrive{from{opacity:0;translate:0 3px}to{opacity:1;translate:0 0}}
+.safari-top-tint,.safari-top-fade{display:none}
 /* Panel changes never grow the outer page or resize the fixed photo. */
 .liquid-ui{
   padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);
@@ -357,40 +358,6 @@
   width:calc(100vw + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));
   height:calc(100vh + env(safe-area-inset-top,0px) + env(safe-area-inset-bottom,0px));
   height:calc(100lvh + env(safe-area-inset-top,0px) + env(safe-area-inset-bottom,0px));
-}
-@supports (-webkit-touch-callout:none){
-  @media(hover:none) and (pointer:coarse){
-    .liquid-ui.campus-photo:has(#workspace:not([hidden])){
-      padding-bottom:max(110px,calc(32px + env(safe-area-inset-bottom,0px)));
-    }
-    .liquid-ui.campus-photo::before,.liquid-ui.campus-photo::after{
-      position:absolute;
-      top:calc(-1 * max(120px,env(safe-area-inset-top,0px)));
-      right:calc(-1 * env(safe-area-inset-right,0px));
-      bottom:0;
-      left:calc(-1 * env(safe-area-inset-left,0px));
-      width:auto;
-      height:auto;
-      background-position:var(--campus-position,50% 45%);
-    }
-    .liquid-ui.campus-photo:has(#auth-view:not([hidden])){
-      background-image:var(--campus-image,none);
-      background-size:cover;
-      background-position:var(--campus-position,50% 50%);
-      background-repeat:no-repeat;
-    }
-    .liquid-ui input[type="date"],.liquid-ui input[type="time"]{
-      -webkit-appearance:none;
-      appearance:none;
-      display:block;
-      box-sizing:border-box;
-      width:100%;
-      min-width:0;
-      max-width:100%;
-      line-height:1.25;
-      text-align:left;
-    }
-  }
 }
 html:has(#auth-view:not([hidden])){height:100%;overflow:hidden;scrollbar-gutter:auto}
 .liquid-ui:has(#auth-view:not([hidden])){height:100vh;height:100svh;min-height:0;overflow:hidden;display:flex;flex-direction:column}
@@ -683,7 +650,7 @@ html:has(#workspace:not([hidden])){scrollbar-gutter:stable}
 .session-date-filter label{white-space:nowrap}
 .session-date-filter input{width:100%;min-width:0;max-width:100%}
 .session-date-filter>button{flex:0 0 auto}
-@media(max-width:760px){.session-date-filter{width:100%}.session-date-filter>div{width:auto;flex:1 1 215px}}
+@media(max-width:760px){.session-date-filter{width:100%}.session-date-filter>div{width:auto;flex:1 1 175px}}
 .session-history-flags .attendance-review-badge{margin:0}
 .capture-heading-meta{font-weight:600}
 .capture-heading-badges{justify-content:flex-end}
@@ -794,6 +761,21 @@ html:has(body.liquid-ui),.liquid-ui{background-color:#d4e2dd}
     backdrop-filter:blur(18px) saturate(.9) contrast(.92) brightness(.96)!important;
   }
 }
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
+  .liquid-ui dialog{
+    background:rgba(249,253,251,.96);
+    -webkit-backdrop-filter:none!important;
+    backdrop-filter:none!important;
+  }
+}
+@media(forced-colors:active){
+  .liquid-ui dialog{
+    background:Canvas;
+    color:CanvasText;
+    -webkit-backdrop-filter:none!important;
+    backdrop-filter:none!important;
+  }
+}
 
 /* Auth tablet/short-height landscape resilience */
 @media(max-width:959px) and (min-width:761px){
@@ -894,16 +876,19 @@ html:has(body.liquid-ui),.liquid-ui{background-color:#d4e2dd}
 .capture-v2 progress::-webkit-progress-value{background:var(--accent);border-radius:999px}
 .capture-v2 progress::-moz-progress-bar{background:var(--accent);border-radius:999px}
 @media(max-width:600px){
+  .liquid-ui .attendance-history .student-history-table table{min-width:0;display:block}
   .student-history-table tbody td:nth-child(3){justify-self:end}
   .attendance-history .form-grid input[type="date"]{width:100%;min-width:0;max-width:100%}
 }
 
 /* Touch targets, checkbox radius, info-item alignment, contrast & cursors */
+.liquid-ui .activity-row-check{display:inline-flex;align-items:center;justify-content:center;padding:0;margin:0;background:transparent;cursor:pointer}
 @media(max-width:760px),(pointer:coarse){
   .liquid-ui .tabs button{min-height:44px;padding:11px 12px}
   .liquid-ui .class-card-actions>button{min-height:44px;padding:10px 14px}
   .liquid-ui .table-wrap td .primary,.liquid-ui .table-wrap td .secondary,.liquid-ui .table-wrap td .ghost{min-height:44px;padding:9px 14px;font-size:12px}
   .liquid-ui .activity-select-all{min-height:44px;padding:6px 4px}
+  .liquid-ui .activity-row-check{min-width:44px;min-height:44px;border-radius:10px}
   .liquid-ui input.activity-checkbox,.liquid-ui .activity-select-all>input{width:24px;height:24px;min-height:24px;border-radius:6px}
 }
 .liquid-ui input.activity-checkbox,.liquid-ui .activity-select-all>input{border-radius:6px}
@@ -914,4 +899,110 @@ html:has(body.liquid-ui),.liquid-ui{background-color:#d4e2dd}
 .liquid-ui [aria-busy="true"] button:disabled{cursor:wait}
 @media(forced-colors:active){
   .liquid-ui .status{border:1px solid ButtonText}
+}
+
+/* iOS 16-27 Safari: non-fixed photo bleed past 100lvh + fixed top tint strip + date control fix */
+@supports (-webkit-touch-callout:none){
+  @media(hover:none) and (pointer:coarse){
+    html:has(body.liquid-ui),
+    .liquid-ui{
+      background-color:#9ec9f2;
+    }
+    html:has(body.liquid-ui){
+      overflow-x:clip;
+    }
+    .safari-top-tint{
+      display:block;
+      position:fixed;
+      top:0;
+      left:0;
+      right:0;
+      height:12px;
+      background-color:#9ec9f2;
+      pointer-events:none;
+      z-index:10;
+    }
+    .safari-top-fade{
+      display:block;
+      position:fixed;
+      top:12px;
+      left:0;
+      right:0;
+      height:22px;
+      background:linear-gradient(to bottom,#9ec9f2,rgba(158,201,242,0));
+      pointer-events:none;
+      z-index:3;
+    }
+    html:has(#auth-view:not([hidden])){
+      height:auto;
+      min-height:100%;
+      overflow-x:clip;
+      overflow-y:auto;
+    }
+    .liquid-ui:has(#auth-view:not([hidden])){
+      height:auto;
+      min-height:calc(100lvh + 2px);
+      overflow:visible;
+    }
+    .liquid-ui:has(#auth-view:not([hidden])) main{
+      flex:0 0 auto;
+      min-height:calc(100svh - 108px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));
+    }
+    .liquid-ui:has(#workspace:not([hidden])){
+      min-height:calc(100lvh + 2px);
+      padding-bottom:max(110px,calc(32px + env(safe-area-inset-bottom,0px)));
+    }
+    .liquid-ui.campus-photo::before{
+      position:absolute;
+      top:0;
+      right:calc(-1 * env(safe-area-inset-right,0px));
+      bottom:auto;
+      left:calc(-1 * env(safe-area-inset-left,0px));
+      width:auto;
+      height:calc(100lvh + 220px);
+      background-position:var(--campus-position,50% 45%);
+      -webkit-mask-image:linear-gradient(to bottom,#000 0%,#000 calc(100% - 140px),transparent 100%);
+      mask-image:linear-gradient(to bottom,#000 0%,#000 calc(100% - 140px),transparent 100%);
+    }
+    .liquid-ui.campus-photo::after{
+      position:absolute;
+      top:0;
+      right:calc(-1 * env(safe-area-inset-right,0px));
+      bottom:-140px;
+      left:calc(-1 * env(safe-area-inset-left,0px));
+      width:auto;
+      height:auto;
+      background:linear-gradient(180deg,rgba(234,242,236,.14) 0px,rgba(232,241,237,.08) 45vh,rgba(214,228,221,.90) calc(100lvh + 80px),#cfe0d8 100%);
+    }
+    .liquid-ui input[type="date"],.liquid-ui input[type="time"]{
+      -webkit-appearance:none;
+      appearance:none;
+      display:flex;
+      align-items:center;
+      box-sizing:border-box;
+      width:100%;
+      min-width:0;
+      max-width:100%;
+      line-height:1.25;
+      text-align:left;
+    }
+    .liquid-ui input[type="date"]{
+      padding-right:38px;
+      background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='%23234239' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2' y='3' width='12' height='11' rx='2'/%3E%3Cpath d='M5 1.5v3M11 1.5v3M2 6.5h12'/%3E%3C/svg%3E");
+      background-repeat:no-repeat;
+      background-position:right 14px center;
+      background-size:16px 16px;
+    }
+    .liquid-ui input[type="date"]::-webkit-date-and-time-value,
+    .liquid-ui input[type="time"]::-webkit-date-and-time-value{
+      margin:0;
+      width:100%;
+      text-align:left;
+      min-height:1.4em;
+      line-height:1.4em;
+    }
+    @media(max-height:639px){
+      .liquid-ui:has(#auth-view:not([hidden])) main{min-height:0}
+    }
+  }
 }

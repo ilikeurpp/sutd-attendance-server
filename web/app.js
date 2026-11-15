@@ -586,14 +586,18 @@
     const activate = !user.active, verb = activate ? "Reactivate" : "Deactivate";
     const valid = () => current(version) && state.user?.id === actorId && state.epoch === epoch;
     if (!valid()) return;
+    const trigger = document.activeElement;
     const dialog = node("dialog", null, "operation-dialog"), form = node("form"), error = node("div", null, "message error");
+    const titleEl = node("h2", `${verb} account?`);
+    titleEl.id = `confirm-acct-title-${Math.random().toString(36).slice(2, 9)}`;
+    dialog.setAttribute("aria-labelledby", titleEl.id);
     dialog.setAttribute("aria-label", `${verb} account`); error.setAttribute("role", "alert"); error.hidden = true;
     const description = `${user.display_name} (${user.email || user.login_name})`;
-    form.append(node("h2", `${verb} account?`), node("p", activate ? `Reactivate ${description}?` : `${description} will be signed out and unable to sign in.`));
+    form.append(titleEl, node("p", activate ? `Reactivate ${description}?` : `${description} will be signed out and unable to sign in.`));
     const controls = node("div", null, "actions"), cancel = button("Cancel", () => dialog.close());
     const confirm = node("button", verb, activate ? "primary" : "secondary danger"); confirm.type = "submit";
     controls.append(cancel, confirm); form.append(error, controls); dialog.append(form); document.body.append(dialog);
-    dialog.addEventListener("close", () => { form.reset(); dialog.remove(); });
+    dialog.addEventListener("close", () => { form.reset(); dialog.remove(); if (trigger?.isConnected && document.activeElement === document.body) trigger.focus?.(); });
     let submitting = false;
     form.addEventListener("submit", async event => {
       event.preventDefault();
@@ -710,16 +714,20 @@
     const valid = () => current(version) && state.user?.id === actorId && state.epoch === epoch;
     if (!valid() || (!ids.length && throughId === null)) return;
     const verb = deleted ? "Restore" : "Delete", label = ids.length === 1 ? "activity" : "activities";
+    const trigger = document.activeElement;
     const dialog = node("dialog", null, "operation-dialog"), form = node("form"), error = node("div", null, "message error");
     dialog.setAttribute("aria-label", `${verb} ${label}`); error.setAttribute("role", "alert"); error.hidden = true;
     const title = throughId === null ? `${verb} ${ids.length} ${label}?` : "Delete all current activity?";
     const detail = throughId !== null ? "All activity recorded through this view will move to Deleted. You can restore it later."
       : deleted ? "The selected activity will return to Activity." : "The selected activity will move to Deleted. You can restore it later.";
-    form.append(node("h2", title), node("p", detail));
+    const titleEl = node("h2", title);
+    titleEl.id = `confirm-audit-title-${Math.random().toString(36).slice(2, 9)}`;
+    dialog.setAttribute("aria-labelledby", titleEl.id);
+    form.append(titleEl, node("p", detail));
     const controls = node("div", null, "actions"), cancel = button("Cancel", () => dialog.close());
     const confirm = node("button", verb, deleted ? "primary" : "secondary danger"); confirm.type = "submit";
     controls.append(cancel, confirm); form.append(error, controls); dialog.append(form); document.body.append(dialog);
-    dialog.addEventListener("close", () => dialog.remove());
+    dialog.addEventListener("close", () => { dialog.remove(); if (trigger?.isConnected && document.activeElement === document.body) trigger.focus?.(); });
     let submitting = false;
     form.addEventListener("submit", async event => {
       event.preventDefault();
@@ -770,11 +778,13 @@
       summary.textContent = `${selected.size} selected`; bulk.disabled = !selected.size;
     };
     const rows = data.events.map(event => {
+      const checkWrap = node("label", null, "activity-row-check");
       const check = node("input", null, "activity-checkbox"); check.type = "checkbox";
       check.setAttribute("aria-label", `Select ${event.action} at ${new Date(event.created_at * 1000).toLocaleString()}`);
+      checkWrap.append(check);
       checks.set(event.id, check);
       check.addEventListener("change", () => { if (check.checked) selected.add(event.id); else selected.delete(event.id); updateSelection(); });
-      return [check, new Date(event.created_at * 1000).toLocaleString(), event.action, event.actor_id || (event.action === "password_reset_requested" ? "Self-service recovery" : "Local operator"), event.reason || "—", button(deleted ? "Restore" : "Delete", () => confirmAuditAction(version, [event.id], deleted), deleted ? "secondary" : "secondary danger")];
+      return [checkWrap, new Date(event.created_at * 1000).toLocaleString(), event.action, event.actor_id || (event.action === "password_reset_requested" ? "Self-service recovery" : "Local operator"), event.reason || "—", button(deleted ? "Restore" : "Delete", () => confirmAuditAction(version, [event.id], deleted), deleted ? "secondary" : "secondary danger")];
     });
     all.addEventListener("change", () => { for (const [id, check] of checks) { check.checked = all.checked; if (all.checked) selected.add(id); else selected.delete(id); } updateSelection(); });
     content.append(table(["Select", "Time", "Action", "Actor", "Reason", "Actions"], rows));
@@ -1031,17 +1041,30 @@
     for (const input of form.querySelectorAll("input,button")) input.disabled = !enabled;
     if (!enabled) passwordPanel.append(node("p", "Password changes are unavailable right now.", "muted"));
     content.append(passwordPanel);
-    const clearMismatch = () => confirmation.setCustomValidity?.("");
-    newPassword.addEventListener?.("input", clearMismatch);
-    confirmation.addEventListener?.("input", clearMismatch);
+    let syncingMismatch = false, mismatchShown = false;
+    const syncMismatch = fromNew => {
+      if (syncingMismatch) return;
+      if (fromNew && newPassword.value !== confirmation.value) return;
+      const hadMismatch = mismatchShown;
+      mismatchShown = false;
+      confirmation.setCustomValidity?.("");
+      if (hadMismatch) {
+        syncingMismatch = true;
+        try { confirmation.dispatchEvent?.(new Event("input", { bubbles: true })); }
+        finally { syncingMismatch = false; }
+      }
+    };
+    newPassword.addEventListener?.("input", () => syncMismatch(true));
+    confirmation.addEventListener?.("input", () => syncMismatch(false));
     form.addEventListener("submit", event => {
       event.preventDefault(); busy(form, async () => {
         if (!current(version) || !enabled) return;
         if (newPassword.value !== confirmation.value) {
+          mismatchShown = true;
           confirmation.setCustomValidity?.("The new passwords do not match.");
           confirmation.reportValidity?.();
           confirmation.focus();
-          throw new Error("The new passwords do not match.");
+          return;
         }
         if (await window.AttendanceRoundsV2?.hasPendingWork(state.user.id)) throw new Error("Send or cancel your saved recording before changing your password.");
         if (!current(version)) return;
