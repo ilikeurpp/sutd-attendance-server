@@ -347,18 +347,36 @@
 .liquid-ui .auth-panel-entering{animation:auth-panel-arrive .16s ease both}
 @keyframes auth-panel-arrive{from{opacity:0;translate:0 3px}to{opacity:1;translate:0 0}}
 /* Panel changes never grow the outer page or resize the fixed photo. */
-.liquid-ui.campus-photo::before,.liquid-ui.campus-photo::after{inset:0 auto auto 0;width:100vw;height:100vh;height:100lvh}
+.liquid-ui{
+  padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);
+}
+.liquid-ui.campus-photo::before,.liquid-ui.campus-photo::after{
+  inset:auto;
+  top:calc(-1 * env(safe-area-inset-top,0px));
+  left:calc(-1 * env(safe-area-inset-left,0px));
+  width:calc(100% + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));
+  height:calc(100vh + env(safe-area-inset-top,0px) + env(safe-area-inset-bottom,0px));
+  height:calc(100lvh + env(safe-area-inset-top,0px) + env(safe-area-inset-bottom,0px));
+}
+@supports (-webkit-touch-callout:none){
+  @media(hover:none) and (pointer:coarse){
+    .liquid-ui.campus-photo::before,.liquid-ui.campus-photo::after{
+      top:calc(-1 * max(96px,env(safe-area-inset-top,0px)));
+      height:calc(100lvh + max(96px,env(safe-area-inset-top,0px)) + max(140px,env(safe-area-inset-bottom,0px)));
+    }
+  }
+}
 html:has(#auth-view:not([hidden])){height:100%;overflow:hidden;scrollbar-gutter:auto}
 .liquid-ui:has(#auth-view:not([hidden])){height:100vh;height:100svh;min-height:0;overflow:hidden;display:flex;flex-direction:column}
 .liquid-ui:has(#auth-view:not([hidden])) .site-header{flex:0 0 116px;width:100%}
 .liquid-ui:has(#auth-view:not([hidden])) main{flex:1 1 auto;min-height:0;width:100%;padding-bottom:20px}
 .liquid-ui:has(#auth-view:not([hidden])) .auth-layout{max-height:100%;margin-bottom:0}
-.liquid-ui:has(#auth-view:not([hidden])) .auth-card{display:flex;flex-direction:column;max-height:calc(100svh - 184px);min-height:0;width:100%}
+.liquid-ui:has(#auth-view:not([hidden])) .auth-card{display:flex;flex-direction:column;max-height:calc(100svh - 184px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));min-height:0;width:100%}
 .liquid-ui .auth-card>.auth-title,.liquid-ui .auth-card>.tabs,.liquid-ui .auth-card>#switch-state,.liquid-ui .auth-card>#auth-message{flex:0 0 auto}
 .liquid-ui .auth-card>[role="tabpanel"]{min-height:0;overflow-y:auto;scrollbar-gutter:stable;overscroll-behavior:contain;flex:1 1 auto}
 @media(max-width:760px){
   .liquid-ui:has(#auth-view:not([hidden])) .site-header{flex:0 0 108px}
-  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100svh - 152px)}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100svh - 152px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
 }
 @media(prefers-reduced-motion:reduce){
   .liquid-ui .auth-height-changing,.liquid-ui .auth-panel-entering,.liquid-ui dialog[open]{animation:none!important;transition:none!important;translate:none}
@@ -634,8 +652,12 @@ html:has(#workspace:not([hidden])){scrollbar-gutter:stable}
 .capture-heading-badges,.capture-stage-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .session-history-heading{justify-content:space-between;margin-bottom:16px}
 .session-history-heading h3{margin:0}
-.session-date-filter{align-items:flex-end}
-.session-date-filter input{min-width:0}
+.session-date-filter{align-items:flex-end;max-width:100%}
+.session-date-filter>div{flex:1 1 180px;width:200px;min-width:0;max-width:100%}
+.session-date-filter label{white-space:nowrap}
+.session-date-filter input{display:block;width:100%;min-width:0;max-width:100%}
+.session-date-filter>button{flex:0 0 auto}
+@media(max-width:760px){.session-date-filter{width:100%}.session-date-filter>div{width:auto;flex:1 1 195px}}
 .session-history-flags .attendance-review-badge{margin:0}
 .capture-heading-meta{font-weight:600}
 .capture-heading-badges{justify-content:flex-end}
@@ -701,12 +723,12 @@ html:has(#workspace:not([hidden])){scrollbar-gutter:stable}
 @media(min-width:761px) and (min-height:640px){
   .liquid-ui:has(#auth-view:not([hidden])) main{margin-top:-76px;padding-top:0;padding-bottom:20px;pointer-events:none}
   .liquid-ui:has(#auth-view:not([hidden])) .auth-layout{margin:0 2% 0 auto;pointer-events:auto}
-  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100svh - 48px)}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100svh - 48px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
 }
 .liquid-ui #login-panel{scrollbar-gutter:auto}
 @media(max-width:760px){
   .liquid-ui .cards{grid-template-columns:1fr}
   .liquid-ui:has(#auth-view:not([hidden])) main{padding-top:4px;padding-bottom:16px}
   .liquid-ui:has(#auth-view:not([hidden])) .auth-layout{margin:0 auto}
-  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100svh - 124px)}
+  .liquid-ui:has(#auth-view:not([hidden])) .auth-card{max-height:calc(100svh - 124px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
 }
