@@ -549,6 +549,10 @@
               ? "Armed / attempted recording in this session"
               : "No recording attempt in this session";
           telemetry.append(node("p", activity));
+          const captureReason = studentInfo.latest_capture_reason || liveInfo?.recording?.capture?.result?.geofence_reason || liveInfo?.capture?.result?.geofence_reason || "";
+          if (captureReason) {
+            telemetry.append(node("p", `Reason: ${captureReason}`));
+          }
           const note = typeof studentInfo.review_reason === "string" ? studentInfo.review_reason.trim() : "";
           if (note && note !== "--" && note !== "—") {
             telemetry.append(node("p", `Student note: ${note}`));
@@ -962,8 +966,14 @@
         const label = labels[attendance.attendance] || "Unchecked";
         const hasTime = Number.isFinite(lesson.created_at);
         const sessionLabel = distinctTitle(lesson) ? lesson.title : (hasTime ? sessionTime.format(lesson.created_at * 1000) : (lesson.title || lesson.class_name));
+        const pill = node("span", label, `status attendance-state-${attendance.attendance}`);
+        let statusCell = pill;
+        if (attendance.attendance === "review_required" && attendance.latest_capture_reason) {
+          statusCell = node("div", null, "student-history-status");
+          statusCell.append(pill, node("div", attendance.latest_capture_reason, "small-note capture-flag-note"));
+        }
         return [lesson.class_name, sessionLabel, hasTime ? sessionDate.format(lesson.created_at * 1000) : "",
-          node("span", label, `status attendance-state-${attendance.attendance}`), review];
+          statusCell, review];
       });
       results.replaceChildren(rows.length ? table(["Class", "Session", "Date", "Attendance", "Review"], rows, "student-history-table") : empty("No attendance records", ""));
     };
@@ -1380,15 +1390,16 @@
       frame = null;
       if (!active || !coarse.matches || reduced.matches || doc.visibilityState === "hidden" || !active.element.isConnected) { settle(); return; }
       const { element, rect, x, y, startX, startY, button } = active;
-      const dx = x - startX, dy = y - startY, strength = button ? .65 : 1;
+      if (!button) { settle(); return; }
+      const dx = x - startX, dy = y - startY, strength = .65;
       element.style.setProperty("--touch-x", `${clamp(dx * .075, 2.5) * strength}px`);
       element.style.setProperty("--touch-y", `${clamp(dy * .075, 2.5) * strength}px`);
       element.style.setProperty("--touch-scale-x", String(1 + Math.min(Math.abs(dx) / 5000, .008) * strength));
       element.style.setProperty("--touch-scale-y", String(1 - Math.min(Math.abs(dy) / 5000, .006) * strength));
-      element.style.setProperty("--touch-rotate", `${clamp(dx / 160, .45) * strength}deg`);
+      element.style.setProperty("--touch-rotate", "0deg");
       element.style.setProperty("--touch-glow-x", `${Math.max(0, Math.min(100, (x - rect.left) / Math.max(1, rect.width) * 100))}%`);
       element.style.setProperty("--touch-glow-y", `${Math.max(0, Math.min(100, (y - rect.top) / Math.max(1, rect.height) * 100))}%`);
-      element.style.setProperty("--touch-glow", button ? ".6" : ".45");
+      element.style.setProperty("--touch-glow", ".6");
     }
     function schedule() { if (frame === null) frame = win.requestAnimationFrame(paint); }
     doc.addEventListener("pointerdown", event => {
@@ -1398,18 +1409,18 @@
       const target = event.target;
       if (!target?.closest || target.closest("input, textarea, select, option, label, a, summary, details, [contenteditable]")) return;
       const button = target.closest("button");
-      if (button?.matches(":disabled")) return;
-      const element = button || target.closest(".auth-card, .workspace-top, .panel, .class-card");
+      if (!button || button.matches(":disabled")) return;
+      const element = button;
       if (!element || !element.isConnected) return;
       const rect = element.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       element.classList.add("touch-feedback", "touch-engaged");
-      active = { element, button: Boolean(button), rect, id: event.pointerId, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY };
+      active = { element, button: true, rect, id: event.pointerId, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY };
       schedule();
     }, { passive: true });
     doc.addEventListener("pointermove", event => {
       if (!active || event.pointerType !== "touch" || event.pointerId !== active.id) return;
-      if (Math.abs(event.clientY - active.startY) > 10 || (!active.button && active.element.matches(".table-wrap") && Math.abs(event.clientX - active.startX) > 10)) { settle(); return; }
+      if (Math.abs(event.clientY - active.startY) > 10 || Math.abs(event.clientX - active.startX) > 10) { settle(); return; }
       active.x = event.clientX; active.y = event.clientY; schedule();
     }, { passive: true });
     for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) doc.addEventListener(name, event => { if (active && event.pointerId === active.id) settle(); }, { passive: true });

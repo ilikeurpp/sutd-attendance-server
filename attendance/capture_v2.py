@@ -19,6 +19,9 @@ PROTOCOL = "sutd-capture-v2"
 CHUNK_BYTES = 262144
 RATES = (32000, 44100, 48000)
 MAX_SECONDS = 330
+GEOFENCE_RADIUS_METERS = 200.0
+GEOFENCE_FAR_REASON = "Distance more than 200m"
+GEOFENCE_DENIED_REASON = "Location permission denied"
 ID = re.compile(r"[a-f0-9]{32}")
 SHA = re.compile(r"[a-f0-9]{64}")
 SCHEMA = """
@@ -59,6 +62,34 @@ def require(condition, code="invalid_v2", message="Invalid whole-record request"
         raise AppError(status, code, message)
 
 
+def haversine_meters(lat1, lon1, lat2, lon2):
+    radius_m = 6371000.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlam = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2.0) ** 2
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+    return radius_m * c
+
+
+def parse_location(value):
+    if value is None:
+        return "omitted", None, None, None
+    require(isinstance(value, dict) and set(value) <= {"status", "lat", "lon", "accuracy_m"})
+    status = value.get("status")
+    require(status in {"granted", "denied", "unavailable"})
+    if status != "granted":
+        require(value.get("lat") is None and value.get("lon") is None and value.get("accuracy_m") is None)
+        return status, None, None, None
+    lat, lon, acc = value.get("lat"), value.get("lon"), value.get("accuracy_m")
+    require(type(lat) in (int, float) and math.isfinite(lat) and -90.0 <= lat <= 90.0)
+    require(type(lon) in (int, float) and math.isfinite(lon) and -180.0 <= lon <= 180.0)
+    if acc is not None:
+        require(type(acc) in (int, float) and math.isfinite(acc) and 0.0 <= acc <= 100000.0)
+        acc = float(acc)
+    return "granted", float(lat), float(lon), acc
+
+
 def header(rate, samples):
     size = samples * 2
     return struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", size + 36, b"WAVE", b"fmt ",
@@ -91,6 +122,10 @@ class CaptureV2:
         self.clock = service.now
         self.seal_slots = threading.BoundedSemaphore(4)
         self._cleanup_lock = threading.Lock()
+        self._geo_lock = threading.Lock()
+        # Ephemeral RAM-only location state: never persisted to DB/disk or exposed to any account.
+        self._round_locations = {}
+        self._recording_locations = {}
         self._last_cleanup_check = -1e18
         with self.store.transaction() as db:
             for statement in SCHEMA.split(";"):
@@ -133,9 +168,44 @@ class CaptureV2:
             if row["completed_at"] is None:
                 self.finish_attempt(db, row["id"], "incomplete", {"status":"incomplete","reason":"upload_expired"})
         db.execute("DELETE FROM cloud_v2_jobs WHERE deadline<?", (now - 3600,))
+        self._prune_ephemeral_locations(db, now)
+
+    def _prunable_tracked_rounds(self, db, now):
+        with self._geo_lock:
+            tracked = sorted(set(self._round_locations) | set(self._recording_locations))
+        if not tracked:
+            return []
+        found = set()
+        prunable = []
+        for offset in range(0, len(tracked), 500):
+            batch = tracked[offset:offset + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows = db.execute(
+                f"SELECT r.id,r.state,r.created_at,v.playback_state,"
+                f"EXISTS(SELECT 1 FROM cloud_v2_jobs j WHERE j.round_id=r.id AND j.state IN('queued','leased')) AS has_job,"
+                f"EXISTS(SELECT 1 FROM capture_v2_recordings rec JOIN capture_attempts a ON a.id=rec.id WHERE a.round_id=r.id AND rec.state IN('recording','uploading','sealing','queued','processing')) AS has_rec "
+                f"FROM capture_rounds r LEFT JOIN capture_v2_rounds v ON v.round_id=r.id WHERE r.id IN({placeholders})",
+                tuple(batch),
+            ).fetchall()
+            for row in rows:
+                found.add(row["id"])
+                if row["playback_state"] in {"failed", "uncertain"} or (
+                    not row["has_job"] and not row["has_rec"] and (row["state"] != "prepared" or row["created_at"] <= now - 7200)
+                ):
+                    prunable.append(row["id"])
+        for rid in tracked:
+            if rid not in found:
+                prunable.append(rid)
+        return prunable
+
+    def _prune_ephemeral_locations(self, db, now):
+        for rid in self._prunable_tracked_rounds(db, now):
+            self._clear_round_locations(rid)
 
     def _needs_cleanup(self, db, now=None):
         now = self.clock() if now is None else now
+        if self._prunable_tracked_rounds(db, now):
+            return True
         return db.execute(
             "SELECT 1 WHERE "
             "EXISTS(SELECT 1 FROM capture_rounds r JOIN capture_v2_rounds v ON v.round_id=r.id WHERE r.state='prepared' AND r.expires_at<=?) "
@@ -185,10 +255,113 @@ class CaptureV2:
         require(row is not None, "not_found", "Whole-record round not found", 404)
         return row
 
-    def public_round(self, row):
+    def _has_lecturer_location(self, round_id):
+        with self._geo_lock:
+            entry = self._round_locations.get(round_id)
+            return bool(entry and entry.get("status") == "granted" and entry.get("lat") is not None and entry.get("lon") is not None)
+
+    def public_round(self, row, *, include_location=False):
         value = self.service._round_view(row)
         value.update(protocol=PROTOCOL,signal=self.info_signal(),playback={"state":row["playback_state"],"version":row["playback_version"],"finished_at":row["finished_at"]})
+        if include_location:
+            value["location"] = {
+                "lecturer_captured": self._has_lecturer_location(row["id"]),
+                "radius_meters": int(GEOFENCE_RADIUS_METERS),
+            }
         return value
+
+    def _save_round_location(self, round_id, parsed_loc, now):
+        status, lat, lon, _acc = parsed_loc
+        if status == "omitted":
+            return
+        with self._geo_lock:
+            existing = self._round_locations.get(round_id)
+            if existing and existing.get("status") == "granted" and status != "granted":
+                return
+            self._round_locations[round_id] = {"status": status, "lat": lat, "lon": lon, "updated_at": now}
+
+    def _save_recording_location(self, recording_id, round_id, user_id, parsed_loc, now):
+        status, lat, lon, _acc = parsed_loc
+        if status == "omitted":
+            return
+        with self._geo_lock:
+            bucket = self._recording_locations.setdefault(round_id, {})
+            existing = bucket.get(recording_id)
+            if existing and existing.get("status") == "granted" and status != "granted":
+                return
+            bucket[recording_id] = {"user_id": user_id, "status": status, "lat": lat, "lon": lon, "updated_at": now}
+
+    def _pop_recording_location(self, round_id, recording_id):
+        with self._geo_lock:
+            bucket = self._recording_locations.get(round_id)
+            if bucket is not None:
+                bucket.pop(recording_id, None)
+                if not bucket:
+                    self._recording_locations.pop(round_id, None)
+
+    def _clear_round_locations(self, round_id):
+        with self._geo_lock:
+            self._round_locations.pop(round_id, None)
+            self._recording_locations.pop(round_id, None)
+
+    def _evaluate_recording_geofence(self, db, round_id, recording_id):
+        active_ids = {
+            row[0]
+            for row in db.execute(
+                "SELECT r.id FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id "
+                "WHERE a.round_id=? AND r.state NOT IN('cancelled','expired')",
+                (round_id,),
+            ).fetchall()
+        }
+        with self._geo_lock:
+            bucket = self._recording_locations.get(round_id, {})
+            entry = bucket.get(recording_id)
+            loc = dict(entry) if entry is not None else None
+            located = [
+                (item["user_id"], item["lat"], item["lon"])
+                for rec_id, item in bucket.items()
+                if rec_id in active_ids and item.get("status") == "granted"
+                and item.get("lat") is not None and item.get("lon") is not None
+            ]
+            lec = dict(self._round_locations[round_id]) if round_id in self._round_locations else None
+        anchor = self._resolve_anchor_from_snapshot(located, lec)
+        if anchor is not None:
+            if loc is None or loc.get("status") != "granted" or loc.get("lat") is None or loc.get("lon") is None:
+                return {"checked": True, "passed": False, "reason": GEOFENCE_DENIED_REASON}
+            dist = haversine_meters(loc["lat"], loc["lon"], anchor["lat"], anchor["lon"])
+            if dist > GEOFENCE_RADIUS_METERS:
+                return {"checked": True, "passed": False, "reason": GEOFENCE_FAR_REASON}
+            return {"checked": True, "passed": True, "reason": None}
+        if loc is not None and loc.get("status") == "denied":
+            return {"checked": True, "passed": False, "reason": GEOFENCE_DENIED_REASON}
+        return {"checked": False, "passed": True, "reason": None}
+
+    @staticmethod
+    def _resolve_anchor_from_snapshot(located, lec):
+        located.sort(key=lambda item: item[0])
+        n = len(located)
+        if n >= 3:
+            best_key = None
+            best_point = None
+            best_count = 0
+            for i in range(n):
+                uid_i, lat_i, lon_i = located[i]
+                cluster_dists = []
+                for j in range(n):
+                    dist = 0.0 if i == j else haversine_meters(lat_i, lon_i, located[j][1], located[j][2])
+                    if dist <= GEOFENCE_RADIUS_METERS:
+                        cluster_dists.append(dist)
+                count = len(cluster_dists)
+                key = (-count, sum(cluster_dists), uid_i)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_point = (lat_i, lon_i)
+                    best_count = count
+            if best_count >= 3 and best_count * 2 > n:
+                return {"source": "student_medoid", "lat": best_point[0], "lon": best_point[1]}
+        if lec and lec.get("status") == "granted" and lec.get("lat") is not None and lec.get("lon") is not None:
+            return {"source": "lecturer", "lat": lec["lat"], "lon": lec["lon"]}
+        return None
 
     @staticmethod
     def info_signal():
@@ -220,13 +393,21 @@ class CaptureV2:
 
     def public_record(self, db, row):
         attempt = self.service._attempt(db, row["id"])
+        capture = self.service._capture_view(attempt)
+        if isinstance(capture, dict) and isinstance(capture.get("result"), dict):
+            capture = dict(capture)
+            capture["result"] = {
+                "status": capture["result"].get("status"),
+                "reason": self.service._safe_capture_reason(attempt),
+            }
         return {"id":row["id"],"round_id":attempt["round_id"],"state":row["state"],"created_at":attempt["created_at"],
                 "recording_deadline":row["recording_deadline"],"upload_deadline":row["upload_deadline"],"sample_rate":row["sample_rate"],
                 "max_seconds":row["max_seconds"],"received_chunks":[{"index":c["chunk_index"],"bytes":c["n"]} for c in db.execute("SELECT chunk_index,length(data) AS n FROM capture_v2_chunks WHERE recording_id=? ORDER BY chunk_index", (row["id"],)).fetchall()],
-                "capture":self.service._capture_view(attempt)}
+                "capture":capture}
 
-    def prepare(self, actor, lesson_id):
+    def prepare(self, actor, lesson_id, *, location=None):
         self.guard()
+        parsed_loc = parse_location(location)
         with self.store.transaction() as db:
             self.cleanup(db);self.service._capture_cleanup(db)
             user=self.service._authorized(db,actor,{"admin","lecturer"});lesson=self.service._lesson(db,lesson_id)
@@ -248,8 +429,9 @@ class CaptureV2:
             rid=uuid.uuid4().hex;now=self.clock()
             db.execute("INSERT INTO capture_rounds(id,lesson_id,private_code,state,created_at,expires_at,playback_mode,created_by) VALUES(?,?,?,'prepared',?,?,'pi_alsa',?)",(rid,lesson_id,code,now,now+self.config.capture_v2_wait_seconds,user["id"]))
             db.execute("INSERT INTO capture_v2_rounds VALUES(?,'unclaimed',0,NULL,NULL,?,?,?)", (rid,self.config.capture_v2_model_id,self.config.capture_v2_rule_id,self.config.capture_v2_min_score_raw))
+            self._save_round_location(rid, parsed_loc, now)
             self.service._audit(db,user["id"],"prepare_v2_round",rid,"Fresh bounded whole-record round prepared")
-            return {"round":self.public_round(self.round_row(db,rid)),"server_time":self.clock()}
+            return {"round":self.public_round(self.round_row(db,rid), include_location=True),"server_time":self.clock()}
 
     def current(self, actor, lesson_id, teacher=False):
         self.cleanup_if_needed()
@@ -270,7 +452,7 @@ class CaptureV2:
                     result["next_lesson"] = self.service._lesson_view(candidates[0], features=feats)
             if row:
                 rid = row[0]
-                result["round"] = self.public_round(self.round_row(db, rid))
+                result["round"] = self.public_round(self.round_row(db, rid), include_location=teacher)
                 if not teacher:
                     ready = db.execute("SELECT * FROM capture_readiness WHERE round_id=? AND user_id=?", (rid, user["id"])).fetchone()
                     result["readiness"] = self.service._ready_view(ready, actor)
@@ -284,6 +466,7 @@ class CaptureV2:
     def reserve(self, actor, round_id, value):
         self.guard(); rid=value.get("recording_id"); rate=value.get("sample_rate")
         require(isinstance(rid,str) and ID.fullmatch(rid) and type(rate) is int and rate in RATES and value.get("max_seconds")==330)
+        parsed_loc = parse_location(value.get("location"))
         with self.store.transaction() as db:
             self.cleanup(db); row=self.student(db,actor,round_id);self.service._open_round(row,self.service._lesson(db,row["lesson_id"]))
             now=self.clock()
@@ -301,9 +484,12 @@ class CaptureV2:
                     db.execute("DELETE FROM capture_v2_recordings WHERE id=?",(existing["id"],))
                     db.execute("DELETE FROM capture_attempts WHERE id=?",(existing["id"],))
                     db.execute("UPDATE capture_readiness SET observed_frames=0,ready_until=0,eligible=0,updated_at=? WHERE round_id=? AND user_id=?",(now,round_id,actor.user["id"]))
+                    self._pop_recording_location(round_id, existing["id"])
                 else:
                     owned,_=self.owner(db,actor,existing["id"],mutate=True)
                     require(existing["id"]==rid and existing["sample_rate"]==rate,"capture_conflict","One recording is reserved per account and round",409)
+                    if existing["state"] == "recording":
+                        self._save_recording_location(existing["id"], round_id, actor.user["id"], parsed_loc, now)
                     return {"recording":self.public_record(db,owned),"server_time":now}
             used=db.execute("SELECT COALESCE(SUM(reserved_bytes),0) FROM capture_v2_recordings WHERE reserved_bytes>0").fetchone()[0]
             used+=db.execute("SELECT COALESCE(SUM(length(wav_bytes)),0) FROM capture_attempts WHERE wav_bytes IS NOT NULL").fetchone()[0]
@@ -316,6 +502,7 @@ class CaptureV2:
                 db.execute("INSERT INTO capture_v2_recordings(id,reserved_bytes,state,sample_rate,max_seconds,recording_deadline,upload_deadline,session_expires,updated_at) VALUES(?,?,'recording',?,330,?,?,?,?)",(rid,size,rate,deadline,upload,actor.expires_at,now))
             except sqlite3.IntegrityError as exc:
                 raise AppError(409,"capture_conflict","One recording is reserved per account and round") from exc
+            self._save_recording_location(rid, round_id, actor.user["id"], parsed_loc, now)
             rec=db.execute("SELECT * FROM capture_v2_recordings WHERE id=?",(rid,)).fetchone()
             return {"recording":self.public_record(db,rec),"server_time":now}
 
@@ -349,7 +536,7 @@ class CaptureV2:
         self.cleanup_if_needed()
         with self.store.connection() as db:
             row, _ = self.teacher(db, actor, round_id)
-            value["round"] = self.public_round(row)
+            value["round"] = self.public_round(row, include_location=True)
             rec_rows = db.execute("SELECT r.*,a.user_id,a.created_at FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=?", (round_id,)).fetchall()
             chunk_rows = db.execute("SELECT c.recording_id,c.chunk_index,length(c.data) AS n FROM capture_v2_chunks c JOIN capture_attempts a ON a.id=c.recording_id WHERE a.round_id=? ORDER BY c.recording_id,c.chunk_index", (round_id,)).fetchall()
             chunks_by_rec = {}
@@ -364,7 +551,9 @@ class CaptureV2:
                     result = capture.get("result")
                     if isinstance(result, dict):
                         metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
-                        capture["result"] = {"status": result.get("status"), "reason": result.get("reason") or metadata.get("reason"), "min_score_raw": result.get("min_score_raw")}
+                        rule = result.get("backend_decision_rule") if isinstance(result.get("backend_decision_rule"), dict) else {}
+                        geo_reason = rule.get("geofence_reason") if rule.get("geofence_reason") in {GEOFENCE_FAR_REASON, GEOFENCE_DENIED_REASON} else None
+                        capture["result"] = {"status": result.get("status"), "reason": result.get("reason") or metadata.get("reason"), "geofence_reason": geo_reason, "min_score_raw": result.get("min_score_raw")}
                     student["capture"] = capture
                 if rec:
                     student["recording"] = {
@@ -397,10 +586,11 @@ class CaptureV2:
         with self.store.transaction() as db:
             row,lesson=self.teacher(db,actor,round_id); self.service._open_round(row,lesson)
             eligible_count=self._start_prepared(db,row,lesson)
-            return {"round":self.public_round(self.round_row(db,round_id)),"eligible_count":eligible_count,"server_time":self.clock()}
+            return {"round":self.public_round(self.round_row(db,round_id), include_location=True),"eligible_count":eligible_count,"server_time":self.clock()}
 
-    def play(self,actor,round_id):
+    def play(self,actor,round_id,*,location=None):
         self.guard()
+        parsed_loc = parse_location(location)
         with self.store.transaction() as db:
             row,lesson=self.teacher(db,actor,round_id);self.service._open_round(row,lesson)
             if row["state"]=="prepared":
@@ -415,10 +605,11 @@ class CaptureV2:
             require(cohort and all(rec["state"]=="recording" and rec["recording_deadline"]>now+22+self.config.capture_v2_tail_seconds for rec in cohort),"recording_window_too_short","The admitted recording window cannot contain this broadcast; close the round and prepare a new one",409)
             audio=broadcast(row["private_code"]);jid=uuid.uuid4().hex;now=self.clock()
             require(all(rec["recording_deadline"]>now+22+self.config.capture_v2_tail_seconds for rec in cohort),"recording_window_too_short","The admitted recording window ended while preparing playback; close the round and prepare a new one",409)
+            self._save_round_location(round_id, parsed_loc, now)
             db.execute("INSERT INTO cloud_v2_jobs(id,kind,round_id,state,created_at,dispatch_by,deadline,payload,audio_sha256,size_bytes,sample_rate) VALUES(?,'playback',?,'queued',?,?,?,?,?,?,32000)",(jid,round_id,now,now+5,now+22,audio,digest(audio),len(audio)))
             db.execute("UPDATE capture_rounds SET playback_claimed_at=? WHERE id=?",(now,round_id))
             db.execute("UPDATE capture_v2_rounds SET playback_state='queued',playback_version=playback_version+1,playback_job_id=? WHERE round_id=?",(jid,round_id))
-            return {"round":self.public_round(self.round_row(db,round_id)),"server_time":now}
+            return {"round":self.public_round(self.round_row(db,round_id), include_location=True),"server_time":now}
 
     def close_round_in_tx(self, db, round_id):
         jobs = db.execute("SELECT * FROM cloud_v2_jobs WHERE round_id=? AND state IN('queued','leased')", (round_id,)).fetchall()
@@ -433,6 +624,8 @@ class CaptureV2:
             self.finish_attempt(db, record["id"], "manual_help", {"status": "error", "reason": "round_cancelled"})
         db.execute("UPDATE capture_v2_recordings SET reserved_bytes=0,updated_at=? WHERE id IN (SELECT id FROM capture_attempts WHERE round_id=?) AND state NOT IN ('recording','uploading','sealing') AND reserved_bytes>0", (self.clock(), round_id))
         db.execute("UPDATE capture_v2_rounds SET playback_state=CASE WHEN playback_state='completed' THEN playback_state ELSE 'failed' END,playback_version=CASE WHEN playback_state IN ('completed','failed') THEN playback_version ELSE playback_version+1 END WHERE round_id=?", (round_id,))
+        if not db.execute("SELECT 1 FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND r.state IN('recording','uploading','sealing','queued','processing') LIMIT 1", (round_id,)).fetchone():
+            self._clear_round_locations(round_id)
 
     def close(self, actor, round_id, reason):
         reason = checked_reason(reason)
@@ -445,7 +638,7 @@ class CaptureV2:
                 db.execute("UPDATE capture_rounds SET state='closed' WHERE id=?", (round_id,))
             self.close_round_in_tx(db, round_id)
             self.service._capture_cleanup(db)
-            return {"round": self.public_round(self.round_row(db, round_id)), "server_time": self.clock()}
+            return {"round": self.public_round(self.round_row(db, round_id), include_location=True), "server_time": self.clock()}
 
     def get_recording(self, actor, rid):
         self.cleanup_if_needed()
@@ -549,6 +742,12 @@ class CaptureV2:
             db.execute("DELETE FROM capture_v2_chunks WHERE recording_id=?",(rid,));db.execute("UPDATE capture_v2_recordings SET state='cancelled',reserved_bytes=0,updated_at=? WHERE id=?",(self.clock(),rid))
             db.execute("UPDATE capture_readiness SET ready_until=0,observed_frames=0 WHERE round_id=? AND user_id=?",(rec["round_id"],rec["user_id"]))
             self.finish_attempt(db,rid,"manual_help",{"status":"error","reason":"student_cancelled"})
+            self._pop_recording_location(rec["round_id"], rid)
+            if round_row["state"] != "prepared":
+                has_pending_rec = db.execute("SELECT 1 FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND r.state IN('recording','uploading','sealing','queued','processing') LIMIT 1", (rec["round_id"],)).fetchone()
+                has_pending_job = db.execute("SELECT 1 FROM cloud_v2_jobs WHERE round_id=? AND state IN('queued','leased') LIMIT 1", (rec["round_id"],)).fetchone()
+                if not has_pending_rec and not has_pending_job:
+                    self._clear_round_locations(rec["round_id"])
             return {"recording":self.public_record(db,db.execute("SELECT * FROM capture_v2_recordings WHERE id=?",(rid,)).fetchone()),"server_time":self.clock()}
 
     def finish_attempt(self,db,rid,status,result):
@@ -650,6 +849,7 @@ class CaptureV2:
                 require(result.get("model_id")==round_row["model_id"] and result.get("rule_id")==round_row["rule_id"] and result.get("status") in {"decoded","unknown","incomplete","ambiguous","error"} and isinstance(result.get("metadata"),dict) and result["metadata"].get("expected_code_received") is False,"pi_model_binding","Wrong temporal model/rule/result schema",422)
                 status="incomplete" if result["status"] in {"incomplete","ambiguous"} else "manual_help"
                 attempt=self.service._attempt(db,job["recording_id"]);user=self.service._user(db,attempt["user_id"])
+                geo=self._evaluate_recording_geofence(db,round_row["id"],attempt["id"])
                 if result["status"]=="decoded":
                     score=result.get("min_score_raw");prediction=result.get("predicted_code")
                     partial=result.get("metadata",{}).get("partial_code")
@@ -662,10 +862,39 @@ class CaptureV2:
                         if recorded_seconds>max_allowed_seconds:
                             within_window=False
                     code_matched=(prediction==round_row["private_code"]) or (isinstance(partial,str) and len(partial)==4 and partial.count("?")<=1 and all(p==e for p,e in zip(partial,round_row["private_code"]) if p!="?"))
-                    status="verified" if within_window and user["active"] and user["generation"]==attempt["generation"] and code_matched and score>=round_row["cutoff"] else "not_verified"
-                    result["backend_decision_rule"]={"raw_score_cutoff":round_row["cutoff"],"exact_code_required":bool(prediction==round_row["private_code"]),"calibrated_probability":False,"within_playback_window":within_window}
+                    status="verified" if within_window and user["active"] and user["generation"]==attempt["generation"] and code_matched and score>=round_row["cutoff"] and geo["passed"] else "not_verified"
+                    if not geo["passed"] and not result.get("reason"):
+                        result["reason"]=geo["reason"]
+                    result["backend_decision_rule"]={
+                        "raw_score_cutoff":round_row["cutoff"],
+                        "exact_code_required":bool(prediction==round_row["private_code"]),
+                        "calibrated_probability":False,
+                        "within_playback_window":within_window,
+                        "geofence_checked":geo["checked"],
+                        "geofence_passed":geo["passed"],
+                        "geofence_radius_meters":int(GEOFENCE_RADIUS_METERS),
+                        "geofence_reason":geo["reason"],
+                    }
                 else:
-                    result["backend_decision_rule"]={"raw_score_cutoff":round_row["cutoff"],"exact_code_required":True,"calibrated_probability":False}
+                    if not geo["passed"] and not result.get("reason"):
+                        result["reason"]=geo["reason"]
+                    result["backend_decision_rule"]={
+                        "raw_score_cutoff":round_row["cutoff"],
+                        "exact_code_required":True,
+                        "calibrated_probability":False,
+                        "geofence_checked":geo["checked"],
+                        "geofence_passed":geo["passed"],
+                        "geofence_radius_meters":int(GEOFENCE_RADIUS_METERS),
+                        "geofence_reason":geo["reason"],
+                    }
                 self.finish_attempt(db,job["recording_id"],status,result)
             db.execute("UPDATE cloud_v2_jobs SET state='completed',payload=NULL,result_json=? WHERE id=?",(encoded,job["id"]))
+            if job["kind"]=="playback":
+                if state=="failed":
+                    self._clear_round_locations(round_row["id"])
+            else:
+                has_pending_rec = db.execute("SELECT 1 FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND r.state IN('recording','uploading','sealing','queued','processing') LIMIT 1", (round_row["id"],)).fetchone()
+                has_pending_job = db.execute("SELECT 1 FROM cloud_v2_jobs WHERE round_id=? AND state IN('queued','leased') LIMIT 1", (round_row["id"],)).fetchone()
+                if not has_pending_rec and not has_pending_job:
+                    self._clear_round_locations(round_row["id"])
             return {"received":True,"duplicate":False}

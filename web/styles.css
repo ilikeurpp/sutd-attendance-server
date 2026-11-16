@@ -640,6 +640,7 @@ html:has(#workspace:not([hidden])){scrollbar-gutter:stable}
 .review-actions .attendance-review-badge{margin-right:0;white-space:nowrap}
 .review-telemetry{margin-bottom:14px;line-height:1.6}
 .review-telemetry p{margin:4px 0}
+.capture-flag-note{margin:5px 0 0;white-space:normal;line-height:1.35}
 
 .session-history-heading,.session-date-filter,.session-history-flags,
 .capture-heading-badges,.capture-stage-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
@@ -835,7 +836,7 @@ html:has(body.liquid-ui),.liquid-ui{background-color:#d4e2dd}
 }
 
 /* Tables across desktop, tablet (761-1150px) & mobile */
-.liquid-ui .table-wrap{max-width:100%;min-width:0;overflow-x:auto;overscroll-behavior-x:contain}
+.liquid-ui .table-wrap{max-width:100%;min-width:0;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;touch-action:pan-x pan-y pinch-zoom;overscroll-behavior-x:contain}
 .liquid-ui .table-wrap th,.liquid-ui .table-wrap td button{white-space:nowrap}
 .liquid-ui .table-wrap td{overflow-wrap:break-word;word-break:normal}
 .liquid-ui .table-wrap table:has(.person-actions){min-width:860px}
@@ -878,6 +879,8 @@ html:has(body.liquid-ui),.liquid-ui{background-color:#d4e2dd}
 @media(max-width:600px){
   .liquid-ui .attendance-history .student-history-table table{min-width:0;display:block}
   .student-history-table tbody td:nth-child(3){justify-self:end}
+  .student-history-status{display:flex;flex-direction:column;align-items:flex-end}
+  .student-history-status .capture-flag-note{max-width:155px;text-align:right}
   .attendance-history .form-grid input[type="date"]{width:100%;min-width:0;max-width:100%}
 }
 

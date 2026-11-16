@@ -11,6 +11,35 @@
   const attendanceLabels = { not_submitted: "Unchecked", pending: "Pending", review_required: "Needs review", present: "Present", absent: "Absent" };
   const sessionDate = new Intl.DateTimeFormat("en-SG", { day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit", timeZone: "Asia/Singapore" });
   const setText = (element, text) => { if (element.textContent !== text) element.textContent = text; };
+  function readLocation() {
+    const geo = globalThis.navigator?.geolocation;
+    if (!geo || typeof geo.getCurrentPosition !== "function") return Promise.resolve({ status: "unavailable" });
+    const query = options => new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => { if (!settled) { settled = true; reject({ code: 3 }); } }, (options.timeout || 5000) + 12000);
+      try {
+        geo.getCurrentPosition(
+          pos => {
+            if (settled) return;
+            settled = true; clearTimeout(timer);
+            const lat = pos?.coords?.latitude, lon = pos?.coords?.longitude, acc = pos?.coords?.accuracy;
+            if (Number.isFinite(lat) && Number.isFinite(lon) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+              const out = { status: "granted", lat, lon };
+              if (Number.isFinite(acc) && acc >= 0 && acc <= 100000) out.accuracy_m = acc;
+              resolve(out);
+            } else resolve({ status: "unavailable" });
+          },
+          err => { if (settled) return; settled = true; clearTimeout(timer); reject(err || { code: 2 }); },
+          options
+        );
+      } catch { if (!settled) { settled = true; clearTimeout(timer); reject({ code: 2 }); } }
+    });
+    return query({ enableHighAccuracy: true, timeout: 6000, maximumAge: 30000 }).catch(err => {
+      if (err?.code === 1) return { status: "denied" };
+      return query({ enableHighAccuracy: false, timeout: 4000, maximumAge: 60000 })
+        .catch(fallbackErr => ({ status: fallbackErr?.code === 1 ? "denied" : "unavailable" }));
+    });
+  }
   function refreshSessionContext(lesson, data) {
     const fresh = data.lesson, next = data.next_lesson;
     if (fresh && (fresh.id !== lesson.id || fresh.class_id !== lesson.class_id)) throw new Error("The session changed unexpectedly. Open your class again.");
@@ -60,7 +89,7 @@
     if (student) panelHeading.append(attendance);
     const wait = Math.ceil((info.limits?.wait_seconds ?? 300) / 60);
     const limit = time(info.limits?.maximum_recording_seconds ?? 330);
-    const disclosure = node("p", `Your microphone records nearby sound, including voices. Audio sends automatically for attendance after playback. Wait up to ${wait} min · ${limit} recording limit.`, "recording-disclosure");
+    const disclosure = node("p", `Your microphone records nearby sound, including voices, and your browser checks room proximity before recording starts. Audio sends automatically for attendance after playback. Wait up to ${wait} min · ${limit} recording limit.`, "recording-disclosure");
     disclosure.hidden = !student;
     const stageRow = node("div", undefined, "capture-stage-row"), icon = node("span", undefined, "capture-state-icon");
     icon.setAttribute("aria-hidden", "true"); icon.hidden = true; stageRow.append(icon, stage);
@@ -115,7 +144,9 @@
           else if (!followCurrentSession && att === "review_required") showStage(ui, "Needs review");
           else if (!followCurrentSession && att === "pending") showStage(ui, "Pending");
           else showStage(ui, followCurrentSession ? "Sound attendance unavailable" : "Session closed");
-          setText(ui.result, data.attendance.manual_reason && data.attendance.manual_reason !== "--" ? data.attendance.manual_reason : "");
+          const manualReason = data.attendance.manual_reason && data.attendance.manual_reason !== "--" ? data.attendance.manual_reason : "";
+          const captureReason = att === "review_required" && data.attendance.latest_capture_reason ? data.attendance.latest_capture_reason : "";
+          setText(ui.result, manualReason || captureReason);
         } catch (error) {
           pollError = true;
           if (ctx.current()) ctx.notify(error.message, "error");
@@ -190,12 +221,12 @@
       const complete = settled && attendance?.attendance === "present";
       const processing = settled && (attendance?.attendance === "pending" || ["queued", "processing"].includes(recording?.state));
       const needsReview = settled && attendance?.attendance === "review_required";
-      const busyCapture = capturing || ["reserving", "permission", "tail", "freezing", "uploading", "discarding"].includes(phase);
+      const busyCapture = capturing || ["location", "reserving", "permission", "tail", "freezing", "uploading", "discarding"].includes(phase);
       const roundDead = !round || round.state === "closed" || ["failed", "uncertain"].includes(round.playback?.state);
       back.hidden = busyCapture || (pending && !roundDead) || typeof ctx.backToSessions !== "function";
       ui.disclosure.hidden = start.hidden;
       showAttendance(ui, attendance);
-      const labels = { reserving: "Preparing recording…", permission: "Allow microphone access", recording: "Recording…", tail: "Finishing recording…",
+      const labels = { location: "Checking location…", reserving: "Preparing recording…", permission: "Allow microphone access", recording: "Recording…", tail: "Finishing recording…",
         freezing: "Saving recording…", uploading: "Sending recording…", retained: "Recording saved", hard_limit: "Recording limit reached",
         stopped_early: "Stopped early", delivery_error: "Upload failed", discarding: "Deleting recording…" };
       const label = complete ? "Complete" : needsReview ? "Needs review" : processing ? "Processing recording…" :
@@ -203,8 +234,9 @@
           round?.state === "closed" ? "Round closed" : recording && !cancelledInPrepared && !local ? "Recording already exists" :
           round?.state === "started" ? "Round started" : round ? "Ready to record" : "Waiting for a round");
       showStage(ui, label, complete ? "complete" : processing || phase === "uploading" ? "loading" : "");
-      const manualReason = settled && attendance?.manual_reason;
-      setText(ui.result, manualReason && manualReason !== "--" ? manualReason : complete ? "Attendance recorded" : "");
+      const manualReason = settled && attendance?.manual_reason && attendance.manual_reason !== "--" ? attendance.manual_reason : "";
+      const captureReason = settled && needsReview && attendance?.latest_capture_reason ? attendance.latest_capture_reason : "";
+      setText(ui.result, manualReason || captureReason || (complete ? "Attendance recorded" : ""));
       const showCaptureBar = (capturing && ["recording", "tail"].includes(phase)) || phase === "uploading";
       ui.progress.hidden = !showCaptureBar;
       ui.progressLabel.hidden = ui.progress.hidden;
@@ -293,6 +325,11 @@
       mic = owned; show();
       try {
         const rate = await owned.prepare(); if (!active() || epoch !== captureEpoch || mic !== owned) { owned.stop(); releaseWakeLock(); return; }
+        phase = "location"; show();
+        const location = await readLocation();
+        if (!active() || epoch !== captureEpoch || mic !== owned) { owned.stop(); releaseWakeLock(); return; }
+        if (round?.id !== roundId || round?.state !== "prepared") throw new Error("The round changed or closed while checking location.");
+        phase = "reserving"; show();
         const effectiveRid = (local && local.roundId === round.id && !local.manifest && local.sampleRate === rate) ? local.id : E.id();
         acquireWakeLock();
         await store.capacity(rate); if (!active() || epoch !== captureEpoch || mic !== owned) { owned.stop(); releaseWakeLock(); return; }
@@ -306,7 +343,7 @@
         }
         if (winner.manifest) { local = winner; physicalStop(); phase = "retained"; return; }
         local = winner; busyAccounts.add(accountId);
-        const data = await ctx.request(`/api/v2/rounds/${roundId}/recordings`, "POST", { recording_id: winner.id, sample_rate: rate, max_seconds: 330 });
+        const data = await ctx.request(`/api/v2/rounds/${roundId}/recordings`, "POST", { recording_id: winner.id, sample_rate: rate, max_seconds: 330, location });
         if (!active() || epoch !== captureEpoch || mic !== owned) { owned.stop(); releaseWakeLock(); return; } syncTime(data); recording = data.recording;
         local = await store.update(winner.id, { state: "recording", sampleRate: rate, uploadDeadline: recording.upload_deadline, recordingDeadline: recording.recording_deadline, updatedAt: Date.now() });
         if (!active() || epoch !== captureEpoch || mic !== owned || !local) { owned.stop(); releaseWakeLock(); return; }
@@ -325,6 +362,7 @@
         if (epoch !== captureEpoch || !active()) { owned.stop(); releaseWakeLock(); return; }
         physicalStop(); if (timeline?.total) { await timeline.cancel().catch(() => {}); local = null; timeline = null; busyAccounts.delete(accountId); }
         else if (local && local.ownerTab === tabId) { local = await store.update(local.id, { state: "reserving", updatedAt: Date.now() }); }
+        else if (!local) { busyAccounts.delete(accountId); }
         if (active()) { phase = "idle"; ctx.notify(`${error.message} The microphone is off. Retry recording setup or ask your lecturer for help.`, "error"); }
       } finally {
         if (mic !== owned || !active() || epoch !== captureEpoch) { owned.stop(); releaseWakeLock(); }
@@ -428,8 +466,17 @@
     const ui = shell(ctx, lesson, false, info), accountId = ctx.account().id, tracker = new E.RoundTracker();
     const followCurrentSession = lesson.state === "open";
     let alive = true, loaded = false, round = null, students = [], attendance = null, pollBusy = false, actionBusy = false, mutationVersion = 0, closedLiveSession = false;
-    let lastRosterSignature = "", pollError = false;
+    let lastRosterSignature = "", pollError = false, cachedLecturerLocation = null, cachedLecturerAt = 0, locationPending = false, rosterScrollingUntil = 0;
     const active = () => alive && ctx.current() && ctx.account()?.id === accountId;
+    if (followCurrentSession) {
+      try {
+        globalThis.navigator?.permissions?.query?.({ name: "geolocation" })?.then?.(perm => {
+          if (active() && perm?.state === "granted") {
+            readLocation().then(loc => { if (active() && loc?.status === "granted") { cachedLecturerLocation = loc; cachedLecturerAt = Date.now(); } }).catch(() => {});
+          }
+        })?.catch?.(() => {});
+      } catch {}
+    }
     const prepare = button("Prepare round", prepareRound, "primary");
     const play = button("Play once", playOnce, "primary");
     const close = button("Cancel round", closeRound, "secondary danger");
@@ -437,6 +484,9 @@
     const csv = button("Export CSV", exportCsv);
     const closeSession = button("Close session", () => ctx.closeSession(), "secondary danger");
     const roster = node("div", undefined, "table-wrap capture-roster");
+    const markRosterScrolling = () => { rosterScrollingUntil = Date.now() + 1200; };
+    roster.addEventListener("scroll", markRosterScrolling, { passive: true });
+    roster.addEventListener("touchstart", markRosterScrolling, { passive: true });
     const counts = node("p", "", "muted");
     const sessionActions = node("div", undefined, "actions capture-session-actions");
     ui.controls.append(prepare, close, play); sessionActions.append(back, csv, closeSession);
@@ -478,6 +528,10 @@
         else if (info.runtime?.speaker_available === false) detail = "No Pi speaker detected.";
         else if (round?.state === "prepared" && !ready) detail = "Waiting for at least one ready student.";
       }
+      if (locationPending && !detail) detail = "Checking classroom location…";
+      else if (!detail && !sessionClosed && soundEnabled && round && round.state !== "closed" && playback === "unclaimed" && round.location) {
+        detail = round.location.lecturer_captured ? "Classroom location ready · 200 m proximity check active." : "No lecturer location · Room anchor uses 3+ student majority cluster.";
+      }
       setText(ui.detail, detail); ui.detail.hidden = !detail;
       const totals = attendance?.counts;
       setText(counts, totals ? `${totals.present} present · ${totals.absent} absent · ${totals.pending} pending · ${totals.review_required} need review · ${totals.not_submitted} unchecked` : "");
@@ -488,9 +542,10 @@
         const noSubmittedAudio = sessionClosed && user.submitted_capture_count === 0 && capture?.status !== "verified";
         const recordingLabel = noSubmittedAudio ? "—" : live?.ready && playback === "unclaimed" ? "Ready" :
           (capture || user.basis === "lecturer") ? description(capture, user) : live?.eligible ? "Recording" : sessionClosed ? "—" : "Waiting";
-        return `${user.student_id}:${user.display_name}:${user.login_name}:${recordingLabel}:${user.attendance}:${user.basis}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}:${user.submitted_capture_count}:${user.attempt_count}:${user.armed_in_lesson}:${live?.ready}:${live?.eligible}`;
+        const flagReason = user.attendance === "review_required" ? (user.latest_capture_reason || live?.recording?.capture?.result?.geofence_reason || "") : "";
+        return `${user.student_id}:${user.display_name}:${user.login_name}:${recordingLabel}:${user.attendance}:${flagReason}:${user.basis}:${user.review_requested_at}:${user.review_resolved_at}:${user.review_reason}:${user.submitted_capture_count}:${user.attempt_count}:${user.armed_in_lesson}:${live?.ready}:${live?.eligible}`;
       }).join(";")}`;
-      if (signature !== lastRosterSignature && !roster.matches?.(":active, :focus-within")) {
+      if (signature !== lastRosterSignature && Date.now() >= rosterScrollingUntil && !roster.matches?.(":active, :focus-within")) {
         lastRosterSignature = signature;
         const prevScroll = roster.scrollLeft || 0;
         const table = node("table"), head = node("thead"), tr = node("tr"), body = node("tbody");
@@ -503,6 +558,8 @@
             (capture || user.basis === "lecturer") ? description(capture, user) : live?.eligible ? "Recording" : sessionClosed ? "—" : "Waiting";
           const status = node("td"), state = user.attendance || "not_submitted";
           status.append(node("span", attendanceLabels[state] || "Unchecked", `status attendance-state-${state}`));
+          const flagReason = state === "review_required" ? (user.latest_capture_reason || live?.recording?.capture?.result?.geofence_reason || "") : "";
+          if (flagReason) status.append(node("div", flagReason, "small-note capture-flag-note"));
           row.append(node("td", `${user.display_name} (${user.login_name})`), node("td", recordingLabel), status);
           const pendingReview = user.review_requested_at != null && user.review_resolved_at == null;
           const reviewActions = node("div", undefined, "review-actions");
@@ -515,13 +572,34 @@
         if (prevScroll) roster.scrollLeft = prevScroll;
       }
     }
-    async function prepareRound() { if (!active() || actionBusy) return; mutationVersion += 1; actionBusy = true; show(); try { const data = await ctx.request(`/api/v2/lecturer/lessons/${lesson.id}/rounds`, "POST", {}); if (active()) { round = tracker.update(data.round); await poll(); } } catch (error) { if (active()) ctx.notify(error.message, "error"); } finally { actionBusy = false; if (active()) show(); } }
+    async function prepareRound() {
+      if (!active() || actionBusy) return;
+      mutationVersion += 1; actionBusy = true; locationPending = true; show();
+      try {
+        const location = await readLocation();
+        locationPending = false;
+        if (!active()) return;
+        mutationVersion += 1;
+        if (location?.status === "granted") { cachedLecturerLocation = location; cachedLecturerAt = Date.now(); }
+        else if (location?.status === "denied") { cachedLecturerLocation = null; cachedLecturerAt = 0; }
+        const body = location ? { location } : {};
+        const data = await ctx.request(`/api/v2/lecturer/lessons/${lesson.id}/rounds`, "POST", body);
+        if (active()) { round = tracker.update(data.round); await poll(); }
+      } catch (error) {
+        locationPending = false;
+        if (active()) ctx.notify(error.message, "error");
+      } finally {
+        locationPending = false; actionBusy = false; if (active()) show();
+      }
+    }
     async function playOnce() {
       if (!active() || actionBusy || !round || round.playback.state !== "unclaimed") return; mutationVersion += 1; actionBusy = true; show();
       try {
         // Admission and Pi dispatch are one server command. Leaving the view
         // after it is accepted cannot suppress a separate playback request.
-        const data = await ctx.request(`/api/v2/lecturer/rounds/${round.id}/play-on-hub`, "POST", {}, { keepalive: true }); if (!active()) return; round = tracker.update(data.round);
+        const freshLoc = cachedLecturerLocation && (Date.now() - cachedLecturerAt) <= 300000 ? cachedLecturerLocation : null;
+        const body = freshLoc ? { location: freshLoc } : {};
+        const data = await ctx.request(`/api/v2/lecturer/rounds/${round.id}/play-on-hub`, "POST", body, { keepalive: true }); if (!active()) return; round = tracker.update(data.round);
         ctx.notify("Playback requested.", "success");
       } catch (error) { if (active()) ctx.notify(`${error.message} The round status will update here. Do not restart the sound for this round.`, "error"); }
       finally { actionBusy = false; if (active()) { await poll(); show(); } }

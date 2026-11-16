@@ -16,8 +16,8 @@ def install_routes(app, service, actor):
 
     @app.post("/api/v2/lecturer/lessons/{lesson_id}/rounds")
     def prepare(lesson_id: str, data: dict, request: Request):
-        require(not data)
-        return engine.prepare(actor(request), lesson_id)
+        require(isinstance(data, dict) and set(data) <= {"location"})
+        return engine.prepare(actor(request), lesson_id, location=data.get("location"))
 
     @app.get("/api/v2/lecturer/lessons/{lesson_id}/round")
     def teacher_current(lesson_id: str, request: Request):
@@ -34,8 +34,8 @@ def install_routes(app, service, actor):
 
     @app.post("/api/v2/lecturer/rounds/{round_id}/play-on-hub")
     def play(round_id: str, data: dict, request: Request):
-        require(not data)
-        return engine.play(actor(request), round_id)
+        require(isinstance(data, dict) and set(data) <= {"location"})
+        return engine.play(actor(request), round_id, location=data.get("location"))
 
     @app.post("/api/v2/lecturer/rounds/{round_id}/close")
     def close(round_id: str, data: dict, request: Request):
@@ -48,7 +48,7 @@ def install_routes(app, service, actor):
 
     @app.post("/api/v2/rounds/{round_id}/recordings")
     def reserve(round_id: str, data: dict, request: Request):
-        require(set(data)=={"recording_id","sample_rate","max_seconds"})
+        require(isinstance(data, dict) and {"recording_id", "sample_rate", "max_seconds"} <= set(data) <= {"recording_id", "sample_rate", "max_seconds", "location"})
         return engine.reserve(actor(request), round_id, data)
 
     @app.post("/api/v2/rounds/{round_id}/ready")

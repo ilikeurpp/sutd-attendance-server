@@ -30,7 +30,7 @@ _RUNTIME_LOG = logging.getLogger("attendance.runtime")
 _ATTENDANCE_DATE_ZONE = timezone(timedelta(hours=8))
 _ATTENDANCE_HISTORY_LIMIT = 200
 _ATTENDANCE_ATTEMPTS = (
-    "SELECT a.id,a.user_id,a.status,a.created_at,a.completed_at,a.manual_json,a.received_at,r.lesson_id "
+    "SELECT a.id,a.user_id,a.status,a.created_at,a.completed_at,a.manual_json,a.received_at,a.result_json,r.lesson_id "
     "FROM capture_attempts a JOIN capture_rounds r ON r.id=a.round_id"
 )
 _ATTENDANCE_EVIDENCE = "(a.received_at IS NOT NULL OR a.status='verified' OR a.manual_json IS NOT NULL)"
@@ -458,7 +458,7 @@ class AuthService:
                 v2_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='capture_v2_recordings'").fetchone() is not None
             if v2_exists:
                 rows = db.execute(
-                    "SELECT r.id FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id "
+                    "SELECT r.id,a.round_id FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id "
                     "JOIN capture_rounds rnd ON rnd.id=a.round_id "
                     "WHERE a.session_id=? AND a.user_id=? AND rnd.state='prepared' AND r.state='recording'",
                     (actor.session_id, user["id"]),
@@ -467,6 +467,8 @@ class AuthService:
                     db.execute("DELETE FROM capture_v2_chunks WHERE recording_id=?", (row["id"],))
                     db.execute("UPDATE capture_v2_recordings SET state='cancelled',reserved_bytes=0,updated_at=? WHERE id=?", (now, row["id"]))
                     db.execute("UPDATE capture_attempts SET status='manual_help',result_json=?,completed_at=? WHERE id=?", ('{"status":"error","reason":"student_logged_out"}', now, row["id"]))
+                    if callable(getattr(self.capture_runtime, "_pop_recording_location", None)):
+                        self.capture_runtime._pop_recording_location(row["round_id"], row["id"])
             self._audit(db, user["id"], "logout", user["id"], "Account logged out; enrollment and lesson locks retained")
         return {"logged_out": True}
 
@@ -815,6 +817,7 @@ class AuthService:
             return {"lessons": lessons}
 
     def close_lesson(self, actor, lesson_id, reason):
+        clean_reason = checked_reason(reason)
         with self.store.transaction() as db:
             user = self._authorized(db, actor, {"lecturer", "admin"})
             lesson = self._lesson(db, lesson_id)
@@ -834,9 +837,7 @@ class AuthService:
                     ).fetchall():
                         self.capture_runtime.close_round_in_tx(db, row["id"])
                 db.execute("UPDATE capture_rounds SET state='closed' WHERE lesson_id=? AND state!='closed'", (lesson_id,))
-                self._audit(db, user["id"], "close_lesson", lesson_id, reason)
-            else:
-                checked_reason(reason)
+                self._audit(db, user["id"], "close_lesson", lesson_id, clean_reason)
             return {"lesson": self._lesson_view(self._lesson(db, lesson_id), db=db)}
 
     def _enter(self, db, user, browser_id, lesson_id):
@@ -1417,7 +1418,10 @@ class AuthService:
             if row["user_id"] != user["id"]:
                 lesson = self._lesson(db, row["lesson_id"])
                 self._class(db, lesson["class_id"], user)
-            return {"capture": self._capture_view(row), "server_time": self.now()}
+            view = self._capture_view(row)
+            if user["role"] == "student" and isinstance(view.get("result"), dict):
+                view["result"] = {"status": view["result"].get("status"), "reason": self._safe_capture_reason(row)}
+            return {"capture": view, "server_time": self.now()}
 
     def capture_help(self, actor, round_id, reason):
         self._capture_enabled()
@@ -1500,6 +1504,24 @@ class AuthService:
             return {"saved": True, "automatic": False, "server_time": self.now()}
 
     @staticmethod
+    def _safe_capture_reason(latest):
+        if not latest or "result_json" not in latest.keys() or not latest["result_json"]:
+            return None
+        try:
+            result = json.loads(latest["result_json"])
+        except Exception:
+            return None
+        if not isinstance(result, dict):
+            return None
+        rule = result.get("backend_decision_rule")
+        allowed = ("Distance more than 200m", "Location permission denied")
+        if isinstance(rule, dict) and rule.get("geofence_reason") in allowed:
+            return rule["geofence_reason"]
+        if result.get("reason") in allowed:
+            return result["reason"]
+        return None
+
+    @staticmethod
     def _attendance_summary(student, attempts, manual, lesson, frozen, review, *, review_reason=None, armed=False):
         submitted = [item for item in attempts if item["received_at"] is not None]
         relevant_attempts = submitted if frozen and submitted else attempts
@@ -1520,10 +1542,12 @@ class AuthService:
             status, basis, decided = "absent", "no_submission", lesson["closed_at"]
         elif latest:
             status = "pending" if latest["status"] in {"reserved", "queued", "processing"} else "review_required"
+        latest_capture_reason = AuthService._safe_capture_reason(latest)
         return {"student_id": student["id"], "login_name": student["login_name"], "display_name": student["display_name"],
                 "account_active": bool(student["active"]), "attendance": status, "basis": basis,
                 "decision_at": decided, "manual_reason": manual["reason"] if manual else None,
                 "latest_capture_status": latest["status"] if latest else None,
+                "latest_capture_reason": latest_capture_reason,
                 "latest_capture_id": latest["id"] if latest else None, "attempt_count": len(attempts),
                 "submitted_capture_count": len(submitted),
                 "review_requested_at": review["requested_at"] if review else None,

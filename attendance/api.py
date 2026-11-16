@@ -203,7 +203,11 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         microphone_enabled = service._capture_active()
-        response.headers["Permissions-Policy"] = ("microphone=(self), camera=()" if microphone_enabled else "microphone=(), camera=()")
+        response.headers["Permissions-Policy"] = (
+            "microphone=(self), geolocation=(self), camera=()"
+            if microphone_enabled
+            else "microphone=(), geolocation=(), camera=()"
+        )
         response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         if config.secure_cookies:
             response.headers["Strict-Transport-Security"] = "max-age=31536000"
@@ -279,7 +283,7 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
                                    and request.headers.get("sec-fetch-dest") == "document")
             if request.headers.get("sec-fetch-site") == "cross-site" and not homepage_navigation:
                 raise AppError(403, "cross_site_request", "Cross-site requests are not accepted")
-            if config.capture_v2_enabled and (request.url.path.startswith(("/api/rounds/","/api/lecturer/rounds/")) or re.fullmatch(r"/api/(?:lecturer/)?lessons/[^/]+/rounds?",request.url.path)):
+            if config.capture_v2_enabled and (request.url.path.startswith(("/api/rounds/","/api/lecturer/rounds/","/api/captures/")) or re.fullmatch(r"/api/(?:lecturer/)?lessons/[^/]+/rounds?",request.url.path)):
                 raise AppError(409,"capture_version","Use the explicitly configured whole-record capture flow")
             if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
                 request.state.hash_deadline = time.monotonic() + (20 if config.database_url else 40)
