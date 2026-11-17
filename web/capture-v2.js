@@ -87,18 +87,14 @@
     const panelHeading = node("div", undefined, "section-heading"), attendance = node("span", "Unchecked", "status");
     panelHeading.append(node("h3", student ? "Attendance" : "Attendance round"));
     if (student) panelHeading.append(attendance);
-    const wait = Math.ceil((info.limits?.wait_seconds ?? 300) / 60);
-    const limit = time(info.limits?.maximum_recording_seconds ?? 330);
-    const disclosure = node("p", `Your microphone records nearby sound, including voices, and your browser checks room proximity before recording starts. Audio sends automatically for attendance after playback. Wait up to ${wait} min · ${limit} recording limit.`, "recording-disclosure");
-    disclosure.hidden = !student;
     const stageRow = node("div", undefined, "capture-stage-row"), icon = node("span", undefined, "capture-state-icon");
     icon.setAttribute("aria-hidden", "true"); icon.hidden = true; stageRow.append(icon, stage);
     const controls = node("div", undefined, "actions"), progress = node("progress"), progressLabel = node("p", "", "recording-progress-label");
     progress.max = 330; progress.value = 0; progress.setAttribute("aria-label", student ? "Recording duration or upload progress" : "Ready participants");
-    panel.append(panelHeading, stageRow, disclosure, detail, progress, progressLabel, controls, result);
+    panel.append(panelHeading, stageRow, detail, progress, progressLabel, controls, result);
     ctx.host.replaceChildren(header, panel);
     if ("inert" in ctx.host) ctx.host.inert = false;
-    const ui = { panel, stage, icon, detail, controls, result, progress, progressLabel, disclosure, attendance, session, hub };
+    const ui = { panel, stage, icon, detail, controls, result, progress, progressLabel, attendance, session, hub };
     showHeader(ui, lesson, info);
     return ui;
   }
@@ -125,7 +121,7 @@
     const ui = shell(ctx, lesson, true, info), accountId = ctx.account().id, sessionExpiry = ctx.sessionExpiresAt(), tabId = E.id(), tracker = new E.RoundTracker();
     const followCurrentSession = lesson.state === "open";
     if (!info.enabled || !info.configured || !followCurrentSession) {
-      ui.disclosure.hidden = ui.progress.hidden = ui.progressLabel.hidden = ui.detail.hidden = true;
+      ui.progress.hidden = ui.progressLabel.hidden = ui.detail.hidden = true;
       showStage(ui, followCurrentSession ? "Sound attendance unavailable" : "Session closed");
       if (typeof ctx.backToSessions === "function") ui.controls.append(button("Back to my classes", () => ctx.backToSessions()));
       let checking = false, pollError = false;
@@ -201,7 +197,7 @@
         back.hidden = typeof ctx.backToSessions !== "function";
         showStage(ui, "Session closed"); showAttendance(ui, null); setText(ui.result, "");
         setText(ui.detail, "Waiting for the next session."); ui.detail.hidden = false;
-        ui.disclosure.hidden = ui.progress.hidden = true; setText(ui.progressLabel, "");
+        ui.progress.hidden = true; setText(ui.progressLabel, "");
         return;
       }
       const capturing = Boolean(mic), pending = Boolean(local && !accepted(recording));
@@ -224,9 +220,8 @@
       const busyCapture = capturing || ["location", "reserving", "permission", "tail", "freezing", "uploading", "discarding"].includes(phase);
       const roundDead = !round || round.state === "closed" || ["failed", "uncertain"].includes(round.playback?.state);
       back.hidden = busyCapture || (pending && !roundDead) || typeof ctx.backToSessions !== "function";
-      ui.disclosure.hidden = start.hidden;
       showAttendance(ui, attendance);
-      const labels = { location: "Checking location…", reserving: "Preparing recording…", permission: "Allow microphone access", recording: "Recording…", tail: "Finishing recording…",
+      const labels = { location: "Preparing recording…", reserving: "Preparing recording…", permission: "Allow microphone access", recording: "Recording…", tail: "Finishing recording…",
         freezing: "Saving recording…", uploading: "Sending recording…", retained: "Recording saved", hard_limit: "Recording limit reached",
         stopped_early: "Stopped early", delivery_error: "Upload failed", discarding: "Deleting recording…" };
       const label = complete ? "Complete" : needsReview ? "Needs review" : processing ? "Processing recording…" :
@@ -328,7 +323,7 @@
         phase = "location"; show();
         const location = await readLocation();
         if (!active() || epoch !== captureEpoch || mic !== owned) { owned.stop(); releaseWakeLock(); return; }
-        if (round?.id !== roundId || round?.state !== "prepared") throw new Error("The round changed or closed while checking location.");
+        if (round?.id !== roundId || round?.state !== "prepared") throw new Error("The round changed or closed before recording started.");
         phase = "reserving"; show();
         const effectiveRid = (local && local.roundId === round.id && !local.manifest && local.sampleRate === rate) ? local.id : E.id();
         acquireWakeLock();
@@ -465,11 +460,12 @@
   async function teacher(ctx, lesson, info) {
     const ui = shell(ctx, lesson, false, info), accountId = ctx.account().id, tracker = new E.RoundTracker();
     const followCurrentSession = lesson.state === "open";
-    let alive = true, loaded = false, round = null, students = [], attendance = null, pollBusy = false, actionBusy = false, giveLocationBusy = false, mutationVersion = 0, closedLiveSession = false;
+    let alive = true, loaded = false, round = null, students = [], attendance = null, pollBusy = false, actionBusy = false, giveLocationBusy = false, locationPostBusy = false, ignoreLocationBusy = false, mutationVersion = 0, closedLiveSession = false;
     let lastRosterSignature = "", pollError = false, rosterScrollingUntil = 0;
     const active = () => alive && ctx.current() && ctx.account()?.id === accountId;
     const prepare = button("Prepare round", prepareRound, "primary");
     const giveLocation = button("Give location", shareLocation, "secondary");
+    const ignoreLocation = button("Ignore location", disableLocation, "secondary");
     const play = button("Play once", playOnce, "primary");
     const close = button("Cancel round", closeRound, "secondary danger");
     const back = button("Back to sessions", () => ctx.backToSessions());
@@ -481,7 +477,7 @@
     roster.addEventListener("touchstart", markRosterScrolling, { passive: true });
     const counts = node("p", "", "muted");
     const sessionActions = node("div", undefined, "actions capture-session-actions");
-    ui.controls.append(prepare, giveLocation, close, play); sessionActions.append(back, csv, closeSession);
+    ui.controls.append(prepare, giveLocation, ignoreLocation, close, play); sessionActions.append(back, csv, closeSession);
     ui.panel.append(roster, counts, sessionActions); ui.progress.hidden = ui.progressLabel.hidden = true;
     function show() {
       if (!active()) return;
@@ -491,25 +487,29 @@
       closeSession.hidden = sessionClosed || typeof ctx.closeSession !== "function";
       if (closedLiveSession) {
         lastRosterSignature = "";
-        prepare.hidden = giveLocation.hidden = play.hidden = close.hidden = true;
+        prepare.hidden = giveLocation.hidden = ignoreLocation.hidden = play.hidden = close.hidden = true;
         showStage(ui, "Session closed"); setText(ui.detail, ""); ui.detail.hidden = true;
         setText(ui.result, ""); setText(counts, "");
         roster.replaceChildren(); return;
       }
       if (!loaded) {
-        prepare.hidden = giveLocation.hidden = play.hidden = close.hidden = true;
+        prepare.hidden = giveLocation.hidden = ignoreLocation.hidden = play.hidden = close.hidden = true;
         showStage(ui, "Checking the round…", "loading");
         setText(ui.detail, ""); ui.detail.hidden = true;
         return;
       }
       const playback = round?.playback?.state || "unclaimed", ready = students.filter(user => user.ready).length;
       const soundEnabled = info.enabled && info.configured;
+      const locationIgnored = Boolean(round?.location?.location_ignored);
       prepare.hidden = sessionClosed || Boolean(round && round.state !== "closed"); prepare.disabled = actionBusy || !soundEnabled;
       giveLocation.hidden = !round || round.state === "closed" || playback !== "unclaimed" || sessionClosed || !soundEnabled;
-      giveLocation.disabled = actionBusy || giveLocationBusy;
+      giveLocation.disabled = actionBusy || giveLocationBusy || ignoreLocationBusy;
+      ignoreLocation.hidden = !round || round.state === "closed" || playback !== "unclaimed" || sessionClosed || !soundEnabled;
+      ignoreLocation.disabled = actionBusy || giveLocationBusy || ignoreLocationBusy || locationIgnored;
+      setText(ignoreLocation, locationIgnored ? "Location ignored" : "Ignore location");
       play.hidden = !round || round.state === "closed" || playback !== "unclaimed" || sessionClosed;
-      play.disabled = actionBusy || !soundEnabled || !info.runtime?.available || info.runtime?.speaker_available === false || (round?.state === "prepared" && !ready);
-      close.hidden = !round || round.state === "closed" || sessionClosed; close.disabled = actionBusy;
+      play.disabled = actionBusy || ignoreLocationBusy || locationPostBusy || !soundEnabled || !info.runtime?.available || info.runtime?.speaker_available === false || (round?.state === "prepared" && !ready);
+      close.hidden = !round || round.state === "closed" || sessionClosed; close.disabled = actionBusy || ignoreLocationBusy || locationPostBusy;
       const states = { unclaimed: `${ready} of ${students.length} ready`, queued: "Waiting for playback…", playing: "Playing sound…",
         completed: "Sound finished", failed: "Playback failed", uncertain: "Playback unconfirmed" };
       const stage = sessionClosed ? "Session closed" : !soundEnabled ? "Sound attendance unavailable" :
@@ -567,6 +567,7 @@
       mutationVersion += 1; actionBusy = true; show();
       try {
         const data = await ctx.request(`/api/v2/lecturer/lessons/${lesson.id}/rounds`, "POST", {});
+        mutationVersion += 1;
         if (active()) { round = tracker.update(data.round); await poll(); }
       } catch (error) {
         if (active()) ctx.notify(error.message, "error");
@@ -575,37 +576,73 @@
       }
     }
     async function shareLocation() {
-      if (!active() || actionBusy || giveLocationBusy || !round || round.state === "closed" || round.playback?.state !== "unclaimed") return;
+      if (!active() || actionBusy || giveLocationBusy || ignoreLocationBusy || !round || round.state === "closed" || round.playback?.state !== "unclaimed") return;
       const targetRoundId = round.id;
       giveLocationBusy = true; show();
       try {
         const location = await readLocation();
-        if (!active() || !round || round.id !== targetRoundId || round.state === "closed" || round.playback?.state !== "unclaimed") return;
-        mutationVersion += 1;
+        if (!active() || actionBusy || ignoreLocationBusy || !round || round.id !== targetRoundId || round.state === "closed" || round.playback?.state !== "unclaimed") return;
+        locationPostBusy = true; mutationVersion += 1; show();
         const data = await ctx.request(`/api/v2/lecturer/rounds/${targetRoundId}/location`, "POST", { location });
+        mutationVersion += 1;
         if (active()) {
           round = tracker.update(data.round);
-          if (location?.status === "granted") ctx.notify("Location saved for this round.", "success");
-          else ctx.notify("Location unavailable or denied; the round can still continue.", "");
           await poll();
         }
       } catch (error) {
         if (active()) ctx.notify(error.message, "error");
       } finally {
-        giveLocationBusy = false; if (active()) show();
+        locationPostBusy = false; giveLocationBusy = false; if (active()) show();
+      }
+    }
+    async function disableLocation() {
+      if (!active() || actionBusy || giveLocationBusy || ignoreLocationBusy || !round || round.state === "closed" || round.playback?.state !== "unclaimed" || round.location?.location_ignored) return;
+      const targetRoundId = round.id;
+      ignoreLocationBusy = true; mutationVersion += 1; show();
+      try {
+        const data = await ctx.request(`/api/v2/lecturer/rounds/${targetRoundId}/location/ignore`, "POST", {});
+        mutationVersion += 1;
+        if (active()) {
+          round = tracker.update(data.round);
+          await poll();
+        }
+      } catch (error) {
+        if (active()) ctx.notify(error.message, "error");
+      } finally {
+        ignoreLocationBusy = false; if (active()) show();
       }
     }
     async function playOnce() {
-      if (!active() || actionBusy || !round || round.playback.state !== "unclaimed") return; mutationVersion += 1; actionBusy = true; show();
+      if (!active() || actionBusy || ignoreLocationBusy || locationPostBusy || !round || round.playback.state !== "unclaimed") return; mutationVersion += 1; actionBusy = true; show();
       try {
         // Admission and Pi dispatch are one server command. Leaving the view
         // after it is accepted cannot suppress a separate playback request.
-        const data = await ctx.request(`/api/v2/lecturer/rounds/${round.id}/play-on-hub`, "POST", {}, { keepalive: true }); if (!active()) return; round = tracker.update(data.round);
+        const data = await ctx.request(`/api/v2/lecturer/rounds/${round.id}/play-on-hub`, "POST", {}, { keepalive: true });
+        mutationVersion += 1;
+        if (!active()) return; round = tracker.update(data.round);
         ctx.notify("Playback requested.", "success");
       } catch (error) { if (active()) ctx.notify(`${error.message} The round status will update here. Do not restart the sound for this round.`, "error"); }
-      finally { actionBusy = false; if (active()) { await poll(); show(); } }
+      finally { try { if (active()) await poll(); } finally { actionBusy = false; if (active()) show(); } }
     }
-    async function closeRound() { if (!active() || !round || actionBusy) return; mutationVersion += 1; actionBusy = true; show(); try { await ctx.request(`/api/v2/lecturer/rounds/${round.id}/close`, "POST", { reason: "Lecturer explicitly cancelled the V2 round; this is not normal playback completion" }); if (active()) await poll(); } catch (error) { if (active()) ctx.notify(error.message, "error"); } finally { actionBusy = false; if (active()) show(); } }
+    async function closeRound() {
+      if (!active() || !round || actionBusy || ignoreLocationBusy || locationPostBusy) return;
+      mutationVersion += 1; actionBusy = true; show();
+      try {
+        const data = await ctx.request(`/api/v2/lecturer/rounds/${round.id}/close`, "POST", { reason: "Lecturer explicitly cancelled the V2 round; this is not normal playback completion" });
+        mutationVersion += 1;
+        if (active()) {
+          if (data?.round) {
+            round = tracker.update(data.round);
+            if (round?.state === "closed") students = [];
+          }
+          await poll();
+        }
+      } catch (error) {
+        if (active()) ctx.notify(error.message, "error");
+      } finally {
+        actionBusy = false; if (active()) show();
+      }
+    }
     async function exportCsv() { try { const bytes = await ctx.request(`/api/lecturer/lessons/${lesson.id}/attendance.csv`, "GET", undefined, { binary: true }); if (!active()) return; const url = URL.createObjectURL(new Blob([bytes], { type: "text/csv;charset=utf-8" })), link = node("a"); link.href = url; link.download = csvDownloadName(lesson); document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000); } catch (error) { if (active()) ctx.notify(error.message, "error"); } }
     async function poll() {
       if (!active() || pollBusy) return; pollBusy = true;
@@ -629,7 +666,7 @@
           if (pollError) { pollError = false; ctx.notify(""); }
           loaded = true; attendance = summary; show();
         }
-      } catch (error) { loaded = true; pollError = true; if (valid()) ctx.notify(error.message, "error"); } finally { pollBusy = false; }
+      } catch (error) { if (valid()) { loaded = true; pollError = true; ctx.notify(error.message, "error"); } } finally { pollBusy = false; }
     }
     const timer = setInterval(poll, 2000);
     ctx.dispose(() => { alive = false; clearInterval(timer); });

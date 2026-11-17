@@ -37,6 +37,11 @@ def install_routes(app, service, actor):
         require(isinstance(data, dict) and set(data) == {"location"})
         return engine.set_round_location(actor(request), round_id, data["location"])
 
+    @app.post("/api/v2/lecturer/rounds/{round_id}/location/ignore")
+    def ignore_location(round_id: str, data: dict, request: Request):
+        require(not data)
+        return engine.ignore_round_location(actor(request), round_id)
+
     @app.post("/api/v2/lecturer/rounds/{round_id}/play-on-hub")
     def play(round_id: str, data: dict, request: Request):
         require(isinstance(data, dict) and set(data) <= {"location"})

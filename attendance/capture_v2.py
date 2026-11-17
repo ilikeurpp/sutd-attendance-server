@@ -127,6 +127,8 @@ class CaptureV2:
         # Ephemeral RAM-only location state: never persisted to DB/disk or exposed to any account.
         self._round_locations = {}
         self._recording_locations = {}
+        self._ignored_location_rounds = set()
+        self._ignored_recordings = {}
         self._last_cleanup_check = -1e18
         with self.store.transaction() as db:
             for statement in SCHEMA.split(";"):
@@ -173,7 +175,12 @@ class CaptureV2:
 
     def _prunable_tracked_rounds(self, db, now):
         with self._geo_lock:
-            tracked = sorted(set(self._round_locations) | set(self._recording_locations))
+            tracked = sorted(
+                set(self._round_locations)
+                | set(self._recording_locations)
+                | self._ignored_location_rounds
+                | set(self._ignored_recordings)
+            )
         if not tracked:
             return []
         found = set()
@@ -190,7 +197,7 @@ class CaptureV2:
             ).fetchall()
             for row in rows:
                 found.add(row["id"])
-                if row["playback_state"] in {"failed", "uncertain"} or (
+                if row["state"] == "closed" or row["playback_state"] in {"failed", "uncertain"} or (
                     not row["has_job"] and not row["has_rec"] and (row["state"] != "prepared" or row["created_at"] <= now - 7200)
                 ):
                     prunable.append(row["id"])
@@ -261,12 +268,17 @@ class CaptureV2:
             entry = self._round_locations.get(round_id)
             return bool(entry and entry.get("status") == "granted" and entry.get("lat") is not None and entry.get("lon") is not None)
 
+    def _is_location_ignored(self, round_id):
+        with self._geo_lock:
+            return round_id in self._ignored_location_rounds
+
     def public_round(self, row, *, include_location=False):
         value = self.service._round_view(row)
         value.update(protocol=PROTOCOL,signal=self.info_signal(),playback={"state":row["playback_state"],"version":row["playback_version"],"finished_at":row["finished_at"]})
         if include_location:
             value["location"] = {
                 "lecturer_captured": self._has_lecturer_location(row["id"]),
+                "location_ignored": self._is_location_ignored(row["id"]),
                 "radius_meters": int(GEOFENCE_RADIUS_METERS),
             }
         return value
@@ -276,6 +288,10 @@ class CaptureV2:
         if status == "omitted":
             return
         with self._geo_lock:
+            if status == "granted":
+                self._ignored_location_rounds.discard(round_id)
+            elif round_id in self._ignored_location_rounds:
+                return
             existing = self._round_locations.get(round_id)
             if existing and existing.get("status") == "granted" and status != "granted":
                 return
@@ -283,9 +299,17 @@ class CaptureV2:
 
     def _save_recording_location(self, recording_id, round_id, user_id, parsed_loc, now):
         status, lat, lon, _acc = parsed_loc
-        if status == "omitted":
-            return
         with self._geo_lock:
+            if round_id in self._ignored_location_rounds:
+                self._ignored_recordings.setdefault(round_id, set()).add(recording_id)
+                return
+            if status == "omitted":
+                return
+            ignored_bucket = self._ignored_recordings.get(round_id)
+            if ignored_bucket is not None:
+                ignored_bucket.discard(recording_id)
+                if not ignored_bucket:
+                    self._ignored_recordings.pop(round_id, None)
             bucket = self._recording_locations.setdefault(round_id, {})
             existing = bucket.get(recording_id)
             if existing and existing.get("status") == "granted" and status != "granted":
@@ -299,11 +323,18 @@ class CaptureV2:
                 bucket.pop(recording_id, None)
                 if not bucket:
                     self._recording_locations.pop(round_id, None)
+            ignored_bucket = self._ignored_recordings.get(round_id)
+            if ignored_bucket is not None:
+                ignored_bucket.discard(recording_id)
+                if not ignored_bucket:
+                    self._ignored_recordings.pop(round_id, None)
 
     def _clear_round_locations(self, round_id):
         with self._geo_lock:
             self._round_locations.pop(round_id, None)
             self._recording_locations.pop(round_id, None)
+            self._ignored_location_rounds.discard(round_id)
+            self._ignored_recordings.pop(round_id, None)
 
     def _evaluate_recording_geofence(self, db, round_id, recording_id):
         active_ids = {
@@ -315,6 +346,9 @@ class CaptureV2:
             ).fetchall()
         }
         with self._geo_lock:
+            if round_id in self._ignored_location_rounds:
+                return {"checked": False, "passed": True, "reason": None}
+            was_wiped_during_ignore = recording_id in self._ignored_recordings.get(round_id, ())
             bucket = self._recording_locations.get(round_id, {})
             entry = bucket.get(recording_id)
             loc = dict(entry) if entry is not None else None
@@ -327,6 +361,8 @@ class CaptureV2:
             lec = dict(self._round_locations[round_id]) if round_id in self._round_locations else None
         anchor = self._resolve_anchor_from_snapshot(located, lec)
         if anchor is not None:
+            if loc is None and was_wiped_during_ignore:
+                return {"checked": False, "passed": True, "reason": None}
             if loc is None or loc.get("status") != "granted" or loc.get("lat") is None or loc.get("lon") is None:
                 return {"checked": True, "passed": False, "reason": GEOFENCE_DENIED_REASON}
             dist = haversine_meters(loc["lat"], loc["lon"], anchor["lat"], anchor["lon"])
@@ -600,6 +636,25 @@ class CaptureV2:
             self._save_round_location(round_id, parsed_loc, now)
             return {"round": self.public_round(row, include_location=True), "server_time": now}
 
+    def ignore_round_location(self, actor, round_id):
+        self.guard()
+        with self.store.transaction() as db:
+            self.cleanup(db)
+            row, lesson = self.teacher(db, actor, round_id)
+            self.service._open_round(row, lesson)
+            require(row["state"] != "closed" and row["playback_state"] == "unclaimed", "round_not_prepared", "Ignore location before playback starts", 409)
+            prior_db_ids = {r[0] for r in db.execute("SELECT id FROM capture_attempts WHERE round_id=?", (round_id,)).fetchall()}
+            with self._geo_lock:
+                self._round_locations.pop(round_id, None)
+                prior_ram_ids = set(self._recording_locations.pop(round_id, None) or ())
+                self._ignored_location_rounds.add(round_id)
+                merged_ids = prior_db_ids | prior_ram_ids
+                if merged_ids:
+                    self._ignored_recordings[round_id] = merged_ids
+                else:
+                    self._ignored_recordings.pop(round_id, None)
+            return {"round": self.public_round(row, include_location=True), "server_time": self.clock()}
+
     def play(self,actor,round_id,*,location=None):
         self.guard()
         parsed_loc = parse_location(location)
@@ -636,8 +691,7 @@ class CaptureV2:
             self.finish_attempt(db, record["id"], "manual_help", {"status": "error", "reason": "round_cancelled"})
         db.execute("UPDATE capture_v2_recordings SET reserved_bytes=0,updated_at=? WHERE id IN (SELECT id FROM capture_attempts WHERE round_id=?) AND state NOT IN ('recording','uploading','sealing') AND reserved_bytes>0", (self.clock(), round_id))
         db.execute("UPDATE capture_v2_rounds SET playback_state=CASE WHEN playback_state='completed' THEN playback_state ELSE 'failed' END,playback_version=CASE WHEN playback_state IN ('completed','failed') THEN playback_version ELSE playback_version+1 END WHERE round_id=?", (round_id,))
-        if not db.execute("SELECT 1 FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id WHERE a.round_id=? AND r.state IN('recording','uploading','sealing','queued','processing') LIMIT 1", (round_id,)).fetchone():
-            self._clear_round_locations(round_id)
+        self._clear_round_locations(round_id)
 
     def close(self, actor, round_id, reason):
         reason = checked_reason(reason)
