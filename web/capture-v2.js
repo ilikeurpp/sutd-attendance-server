@@ -465,19 +465,11 @@
   async function teacher(ctx, lesson, info) {
     const ui = shell(ctx, lesson, false, info), accountId = ctx.account().id, tracker = new E.RoundTracker();
     const followCurrentSession = lesson.state === "open";
-    let alive = true, loaded = false, round = null, students = [], attendance = null, pollBusy = false, actionBusy = false, mutationVersion = 0, closedLiveSession = false;
-    let lastRosterSignature = "", pollError = false, cachedLecturerLocation = null, cachedLecturerAt = 0, locationPending = false, rosterScrollingUntil = 0;
+    let alive = true, loaded = false, round = null, students = [], attendance = null, pollBusy = false, actionBusy = false, giveLocationBusy = false, mutationVersion = 0, closedLiveSession = false;
+    let lastRosterSignature = "", pollError = false, rosterScrollingUntil = 0;
     const active = () => alive && ctx.current() && ctx.account()?.id === accountId;
-    if (followCurrentSession) {
-      try {
-        globalThis.navigator?.permissions?.query?.({ name: "geolocation" })?.then?.(perm => {
-          if (active() && perm?.state === "granted") {
-            readLocation().then(loc => { if (active() && loc?.status === "granted") { cachedLecturerLocation = loc; cachedLecturerAt = Date.now(); } }).catch(() => {});
-          }
-        })?.catch?.(() => {});
-      } catch {}
-    }
     const prepare = button("Prepare round", prepareRound, "primary");
+    const giveLocation = button("Give location", shareLocation, "secondary");
     const play = button("Play once", playOnce, "primary");
     const close = button("Cancel round", closeRound, "secondary danger");
     const back = button("Back to sessions", () => ctx.backToSessions());
@@ -489,7 +481,7 @@
     roster.addEventListener("touchstart", markRosterScrolling, { passive: true });
     const counts = node("p", "", "muted");
     const sessionActions = node("div", undefined, "actions capture-session-actions");
-    ui.controls.append(prepare, close, play); sessionActions.append(back, csv, closeSession);
+    ui.controls.append(prepare, giveLocation, close, play); sessionActions.append(back, csv, closeSession);
     ui.panel.append(roster, counts, sessionActions); ui.progress.hidden = ui.progressLabel.hidden = true;
     function show() {
       if (!active()) return;
@@ -499,13 +491,13 @@
       closeSession.hidden = sessionClosed || typeof ctx.closeSession !== "function";
       if (closedLiveSession) {
         lastRosterSignature = "";
-        prepare.hidden = play.hidden = close.hidden = true;
+        prepare.hidden = giveLocation.hidden = play.hidden = close.hidden = true;
         showStage(ui, "Session closed"); setText(ui.detail, ""); ui.detail.hidden = true;
         setText(ui.result, ""); setText(counts, "");
         roster.replaceChildren(); return;
       }
       if (!loaded) {
-        prepare.hidden = play.hidden = close.hidden = true;
+        prepare.hidden = giveLocation.hidden = play.hidden = close.hidden = true;
         showStage(ui, "Checking the round…", "loading");
         setText(ui.detail, ""); ui.detail.hidden = true;
         return;
@@ -513,6 +505,8 @@
       const playback = round?.playback?.state || "unclaimed", ready = students.filter(user => user.ready).length;
       const soundEnabled = info.enabled && info.configured;
       prepare.hidden = sessionClosed || Boolean(round && round.state !== "closed"); prepare.disabled = actionBusy || !soundEnabled;
+      giveLocation.hidden = !round || round.state === "closed" || playback !== "unclaimed" || sessionClosed || !soundEnabled;
+      giveLocation.disabled = actionBusy || giveLocationBusy;
       play.hidden = !round || round.state === "closed" || playback !== "unclaimed" || sessionClosed;
       play.disabled = actionBusy || !soundEnabled || !info.runtime?.available || info.runtime?.speaker_available === false || (round?.state === "prepared" && !ready);
       close.hidden = !round || round.state === "closed" || sessionClosed; close.disabled = actionBusy;
@@ -527,10 +521,6 @@
         if (!info.runtime?.available) detail = "Pi worker is offline.";
         else if (info.runtime?.speaker_available === false) detail = "No Pi speaker detected.";
         else if (round?.state === "prepared" && !ready) detail = "Waiting for at least one ready student.";
-      }
-      if (locationPending && !detail) detail = "Checking classroom location…";
-      else if (!detail && !sessionClosed && soundEnabled && round && round.state !== "closed" && playback === "unclaimed" && round.location) {
-        detail = round.location.lecturer_captured ? "Classroom location ready · 200 m proximity check active." : "No lecturer location · Room anchor uses 3+ student majority cluster.";
       }
       setText(ui.detail, detail); ui.detail.hidden = !detail;
       const totals = attendance?.counts;
@@ -574,22 +564,35 @@
     }
     async function prepareRound() {
       if (!active() || actionBusy) return;
-      mutationVersion += 1; actionBusy = true; locationPending = true; show();
+      mutationVersion += 1; actionBusy = true; show();
       try {
-        const location = await readLocation();
-        locationPending = false;
-        if (!active()) return;
-        mutationVersion += 1;
-        if (location?.status === "granted") { cachedLecturerLocation = location; cachedLecturerAt = Date.now(); }
-        else if (location?.status === "denied") { cachedLecturerLocation = null; cachedLecturerAt = 0; }
-        const body = location ? { location } : {};
-        const data = await ctx.request(`/api/v2/lecturer/lessons/${lesson.id}/rounds`, "POST", body);
+        const data = await ctx.request(`/api/v2/lecturer/lessons/${lesson.id}/rounds`, "POST", {});
         if (active()) { round = tracker.update(data.round); await poll(); }
       } catch (error) {
-        locationPending = false;
         if (active()) ctx.notify(error.message, "error");
       } finally {
-        locationPending = false; actionBusy = false; if (active()) show();
+        actionBusy = false; if (active()) show();
+      }
+    }
+    async function shareLocation() {
+      if (!active() || actionBusy || giveLocationBusy || !round || round.state === "closed" || round.playback?.state !== "unclaimed") return;
+      const targetRoundId = round.id;
+      giveLocationBusy = true; show();
+      try {
+        const location = await readLocation();
+        if (!active() || !round || round.id !== targetRoundId || round.state === "closed" || round.playback?.state !== "unclaimed") return;
+        mutationVersion += 1;
+        const data = await ctx.request(`/api/v2/lecturer/rounds/${targetRoundId}/location`, "POST", { location });
+        if (active()) {
+          round = tracker.update(data.round);
+          if (location?.status === "granted") ctx.notify("Location saved for this round.", "success");
+          else ctx.notify("Location unavailable or denied; the round can still continue.", "");
+          await poll();
+        }
+      } catch (error) {
+        if (active()) ctx.notify(error.message, "error");
+      } finally {
+        giveLocationBusy = false; if (active()) show();
       }
     }
     async function playOnce() {
@@ -597,9 +600,7 @@
       try {
         // Admission and Pi dispatch are one server command. Leaving the view
         // after it is accepted cannot suppress a separate playback request.
-        const freshLoc = cachedLecturerLocation && (Date.now() - cachedLecturerAt) <= 300000 ? cachedLecturerLocation : null;
-        const body = freshLoc ? { location: freshLoc } : {};
-        const data = await ctx.request(`/api/v2/lecturer/rounds/${round.id}/play-on-hub`, "POST", body, { keepalive: true }); if (!active()) return; round = tracker.update(data.round);
+        const data = await ctx.request(`/api/v2/lecturer/rounds/${round.id}/play-on-hub`, "POST", {}, { keepalive: true }); if (!active()) return; round = tracker.update(data.round);
         ctx.notify("Playback requested.", "success");
       } catch (error) { if (active()) ctx.notify(`${error.message} The round status will update here. Do not restart the sound for this round.`, "error"); }
       finally { actionBusy = false; if (active()) { await poll(); show(); } }

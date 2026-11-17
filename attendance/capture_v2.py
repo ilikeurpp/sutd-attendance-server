@@ -588,6 +588,19 @@ class CaptureV2:
             eligible_count=self._start_prepared(db,row,lesson)
             return {"round":self.public_round(self.round_row(db,round_id), include_location=True),"eligible_count":eligible_count,"server_time":self.clock()}
 
+    def set_round_location(self, actor, round_id, location):
+        self.guard()
+        parsed_loc = parse_location(location)
+        require(parsed_loc[0] != "omitted")
+        with self.store.transaction() as db:
+            self.cleanup(db)
+            row, lesson = self.teacher(db, actor, round_id)
+            self.service._open_round(row, lesson)
+            require(row["state"] != "closed" and row["playback_state"] == "unclaimed", "round_not_prepared", "Share location before playback starts", 409)
+            now = self.clock()
+            self._save_round_location(round_id, parsed_loc, now)
+            return {"round": self.public_round(row, include_location=True), "server_time": now}
+
     def play(self,actor,round_id,*,location=None):
         self.guard()
         parsed_loc = parse_location(location)
