@@ -20,6 +20,7 @@ CHUNK_BYTES = 262144
 RATES = (32000, 44100, 48000)
 MAX_SECONDS = 330
 GEOFENCE_RADIUS_METERS = 200.0
+MIN_MEDOID_STUDENTS = 10
 GEOFENCE_FAR_REASON = "Distance more than 200m"
 GEOFENCE_DENIED_REASON = "Location permission denied"
 ID = re.compile(r"[a-f0-9]{32}")
@@ -332,15 +333,13 @@ class CaptureV2:
             if dist > GEOFENCE_RADIUS_METERS:
                 return {"checked": True, "passed": False, "reason": GEOFENCE_FAR_REASON}
             return {"checked": True, "passed": True, "reason": None}
-        if loc is not None and loc.get("status") == "denied":
-            return {"checked": True, "passed": False, "reason": GEOFENCE_DENIED_REASON}
         return {"checked": False, "passed": True, "reason": None}
 
     @staticmethod
     def _resolve_anchor_from_snapshot(located, lec):
         located.sort(key=lambda item: item[0])
         n = len(located)
-        if n >= 3:
+        if n >= MIN_MEDOID_STUDENTS:
             best_key = None
             best_point = None
             best_count = 0
@@ -357,7 +356,7 @@ class CaptureV2:
                     best_key = key
                     best_point = (lat_i, lon_i)
                     best_count = count
-            if best_count >= 3 and best_count * 2 > n:
+            if best_count * 2 > n:
                 return {"source": "student_medoid", "lat": best_point[0], "lon": best_point[1]}
         if lec and lec.get("status") == "granted" and lec.get("lat") is not None and lec.get("lon") is not None:
             return {"source": "lecturer", "lat": lec["lat"], "lon": lec["lon"]}
