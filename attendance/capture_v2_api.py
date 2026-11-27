@@ -16,8 +16,8 @@ def install_routes(app, service, actor):
 
     @app.post("/api/v2/lecturer/lessons/{lesson_id}/rounds")
     def prepare(lesson_id: str, data: dict, request: Request):
-        require(isinstance(data, dict) and set(data) <= {"location"})
-        return engine.prepare(actor(request), lesson_id, location=data.get("location"))
+        require(isinstance(data, dict) and set(data) <= {"location", "device_id"})
+        return engine.prepare(actor(request), lesson_id, location=data.get("location"), device_id=data.get("device_id"))
 
     @app.get("/api/v2/lecturer/lessons/{lesson_id}/round")
     def teacher_current(lesson_id: str, request: Request):
@@ -42,10 +42,15 @@ def install_routes(app, service, actor):
         require(not data)
         return engine.ignore_round_location(actor(request), round_id)
 
+    @app.post("/api/v2/lecturer/rounds/{round_id}/device")
+    def set_round_device(round_id: str, data: dict, request: Request):
+        require(isinstance(data, dict) and set(data) == {"device_id"})
+        return engine.set_round_device(actor(request), round_id, data.get("device_id"))
+
     @app.post("/api/v2/lecturer/rounds/{round_id}/play-on-hub")
     def play(round_id: str, data: dict, request: Request):
-        require(isinstance(data, dict) and set(data) <= {"location"})
-        return engine.play(actor(request), round_id, location=data.get("location"))
+        require(isinstance(data, dict) and set(data) <= {"location", "device_id"})
+        return engine.play(actor(request), round_id, location=data.get("location"), device_id=data.get("device_id"))
 
     @app.post("/api/v2/lecturer/rounds/{round_id}/close")
     def close(round_id: str, data: dict, request: Request):

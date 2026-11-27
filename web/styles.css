@@ -856,8 +856,14 @@ html:has(body.liquid-ui),.liquid-ui{background-color:#d4e2dd}
 
 /* V1 & V2 capture controls, Safari progress bar & mobile history cards */
 .capture-panel>.actions{justify-content:flex-start}
+.capture-pi-picker{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:2px 0 12px}
+.capture-pi-picker[hidden]{display:none}
+.capture-pi-label{margin:0;font-weight:600;white-space:nowrap}
+.capture-pi-select{width:auto;min-width:240px;max-width:100%;flex:0 1 360px}
 .capture-v2 .actions button,.capture-panel>.actions button{text-align:center}
 @media(max-width:760px){
+  .capture-pi-picker{display:grid;grid-template-columns:1fr;gap:6px}
+  .capture-pi-select{width:100%;min-width:0;flex:1 1 auto}
   .capture-panel>.actions{display:grid;grid-template-columns:1fr}
   .capture-panel>.actions button{width:100%}
   .capture-panel>.capture-session-actions>.danger{margin-left:0}

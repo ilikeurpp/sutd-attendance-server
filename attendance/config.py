@@ -36,6 +36,7 @@ class AppConfig:
     capture_v2_model_id: str | None = None
     capture_v2_rule_id: str | None = None
     capture_v2_device_id: str = "pi-classroom-01"
+    capture_v2_device_ids: tuple[str, ...] = ()
     capture_v2_wait_seconds: int = 300
     capture_v2_upload_seconds: int = 180
     capture_v2_tail_seconds: float = .5
@@ -72,8 +73,25 @@ class AppConfig:
         for value in (self.capture_v2_model_id, self.capture_v2_rule_id):
             if value is not None and (not isinstance(value,str) or not re.fullmatch(r"[a-f0-9]{64}", value)):
                 raise ValueError("Capture v2 identity must be an actual SHA256")
-        if not isinstance(self.capture_v2_device_id,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.capture_v2_device_id):
+        raw_ids = self.capture_v2_device_ids if self.capture_v2_device_ids else self.capture_v2_device_id
+        if isinstance(raw_ids, str):
+            parts = [part.strip() for part in raw_ids.split(",")]
+            if not parts or any(not part for part in parts):
+                raise ValueError("Invalid capture v2 classroom device ID")
+        elif isinstance(raw_ids, (tuple, list)):
+            parts = [part.strip() if isinstance(part, str) else "" for part in raw_ids]
+            if not parts or any(not part for part in parts):
+                raise ValueError("Invalid capture v2 classroom device ID")
+        else:
             raise ValueError("Invalid capture v2 classroom device ID")
+        seen_ids: list[str] = []
+        for item in parts:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item):
+                raise ValueError("Invalid capture v2 classroom device ID")
+            if item not in seen_ids:
+                seen_ids.append(item)
+        object.__setattr__(self, "capture_v2_device_ids", tuple(seen_ids))
+        object.__setattr__(self, "capture_v2_device_id", seen_ids[0])
         parsed = urlsplit(self.origin)
         if (parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username
                 or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}):

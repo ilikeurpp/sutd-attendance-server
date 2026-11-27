@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS capture_v2_rounds(
  round_id TEXT PRIMARY KEY REFERENCES capture_rounds(id), playback_state TEXT NOT NULL,
  playback_version INTEGER NOT NULL, playback_job_id TEXT, finished_at DOUBLE PRECISION,
  model_id TEXT NOT NULL, rule_id TEXT NOT NULL, cutoff DOUBLE PRECISION NOT NULL);
+CREATE TABLE IF NOT EXISTS capture_v2_round_devices(
+ round_id TEXT PRIMARY KEY, device_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS capture_v2_recordings(
  id TEXT PRIMARY KEY REFERENCES capture_attempts(id), reserved_bytes INTEGER NOT NULL,
  state TEXT NOT NULL, sample_rate INTEGER NOT NULL, max_seconds INTEGER NOT NULL,
@@ -50,7 +52,10 @@ CREATE TABLE IF NOT EXISTS cloud_v2_jobs(
  deadline DOUBLE PRECISION NOT NULL, lease_until DOUBLE PRECISION, lease_hash TEXT,
  session_id TEXT, payload BYTEA, audio_sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL,
  sample_rate INTEGER NOT NULL, result_json TEXT);
+CREATE TABLE IF NOT EXISTS cloud_v2_job_devices(
+ job_id TEXT PRIMARY KEY, target_device_id TEXT, leased_device_id TEXT);
 CREATE INDEX IF NOT EXISTS cloud_v2_job_queue ON cloud_v2_jobs(state,created_at);
+CREATE INDEX IF NOT EXISTS cloud_v2_job_devices_target ON cloud_v2_job_devices(target_device_id);
 """
 
 
@@ -163,6 +168,7 @@ class CaptureV2:
             else:
                 self.finish_attempt(db, job["recording_id"], "manual_help", {"status":"error","reason":"processing_deadline"})
         # Re-lease inference after worker loss. Playback is never re-queued.
+        db.execute("UPDATE cloud_v2_job_devices SET leased_device_id=NULL WHERE job_id IN (SELECT id FROM cloud_v2_jobs WHERE kind='infer' AND state='leased' AND lease_until<=? AND deadline>?)", (now, now))
         db.execute("UPDATE cloud_v2_jobs SET state='queued',lease_hash=NULL,session_id=NULL WHERE kind='infer' AND state='leased' AND lease_until<=? AND deadline>?", (now, now))
         rows = db.execute("SELECT r.id,r.state,a.completed_at FROM capture_v2_recordings r JOIN capture_attempts a ON a.id=r.id JOIN capture_rounds cr ON cr.id=a.round_id WHERE r.reserved_bytes>0 AND ((r.state IN('recording','uploading','sealing') AND (r.upload_deadline<=? OR cr.state='closed')) OR (a.completed_at IS NOT NULL AND a.completed_at<=?))", (now, now - 3600)).fetchall()
         for row in rows:
@@ -171,6 +177,8 @@ class CaptureV2:
             if row["completed_at"] is None:
                 self.finish_attempt(db, row["id"], "incomplete", {"status":"incomplete","reason":"upload_expired"})
         db.execute("DELETE FROM cloud_v2_jobs WHERE deadline<?", (now - 3600,))
+        db.execute("DELETE FROM cloud_v2_job_devices WHERE job_id NOT IN (SELECT id FROM cloud_v2_jobs)")
+        db.execute("DELETE FROM capture_v2_round_devices WHERE round_id NOT IN (SELECT id FROM capture_rounds)")
         self._prune_ephemeral_locations(db, now)
 
     def _prunable_tracked_rounds(self, db, now):
@@ -236,18 +244,56 @@ class CaptureV2:
         with self.store.transaction() as db:
             self.cleanup(db)
 
-    def availability(self, kind="infer", db=None):
+    def _resolve_device_id(self, device_id=None, *, db=None):
+        if device_id is None or device_id == "":
+            if len(self.config.capture_v2_device_ids) > 1:
+                for dev in self.devices_status(db=db):
+                    if dev["speaker_available"]:
+                        return dev["id"]
+            return self.config.capture_v2_device_id
+        require(isinstance(device_id, str) and device_id in self.config.capture_v2_device_ids, "invalid_device", "Unknown classroom Pi device", 400)
+        return device_id
+
+    def _round_device_id(self, db, round_id):
+        meta = db.execute("SELECT device_id FROM capture_v2_round_devices WHERE round_id=?", (round_id,)).fetchone()
+        dev = meta["device_id"] if meta and meta["device_id"] else self.config.capture_v2_device_id
+        return dev if dev in self.config.capture_v2_device_ids else self.config.capture_v2_device_id
+
+    def devices_status(self, db=None):
         if db is None:
             with self.store.connection() as conn:
-                row = conn.execute("SELECT * FROM cloud_v2_devices WHERE id=?", (self.config.capture_v2_device_id,)).fetchone()
+                rows = conn.execute("SELECT * FROM cloud_v2_devices").fetchall()
         else:
-            row = db.execute("SELECT * FROM cloud_v2_devices WHERE id=?", (self.config.capture_v2_device_id,)).fetchone()
-        alive = bool(self.configured and row and row["seen_at"] > self.clock() - 20 and row["runtime_ready"])
-        speaker = bool(alive and row["speaker_ready"])
+            rows = db.execute("SELECT * FROM cloud_v2_devices").fetchall()
+        by_id = {row["id"]: row for row in rows}
+        cutoff = self.clock() - 20
+        devices = []
+        for dev_id in self.config.capture_v2_device_ids:
+            row = by_id.get(dev_id)
+            alive = bool(self.configured and row and row["seen_at"] > cutoff and row["runtime_ready"])
+            speaker = bool(alive and row["speaker_ready"])
+            devices.append({
+                "id": dev_id,
+                "available": alive,
+                "speaker_available": speaker,
+                "state": "ready" if speaker else ("speaker_unavailable" if alive else "pi_disconnected_or_unconfigured"),
+            })
+        return devices
+
+    def availability(self, kind="infer", db=None, device_id=None):
+        devices = self.devices_status(db=db)
+        if device_id is not None:
+            selected = next((d for d in devices if d["id"] == device_id), None)
+            alive = bool(selected and selected["available"])
+            speaker = bool(selected and selected["speaker_available"])
+        else:
+            alive = any(d["available"] for d in devices)
+            speaker = any(d["speaker_available"] for d in devices)
         ready = alive if kind == "infer" else speaker
         return {"available":ready,"speaker_available":speaker,"state":"ready" if ready else "pi_disconnected_or_unconfigured",
                 "model_id":self.config.capture_v2_model_id,"rule_id":self.config.capture_v2_rule_id,
-                "physical_playback_confirmed":False}
+                "physical_playback_confirmed":False,"device_id":device_id or self.config.capture_v2_device_id,
+                "device_ids":[d["id"] for d in devices],"devices":devices}
 
     def info(self):
         return {"enabled":self.config.capture_v2_enabled,"configured":self.configured,"protocol":PROTOCOL,
@@ -259,7 +305,7 @@ class CaptureV2:
                 "runtime":self.availability(),"server_time":self.clock()}
 
     def round_row(self, db, round_id):
-        row = db.execute("SELECT r.*,v.playback_state,v.playback_version,v.playback_job_id,v.finished_at,v.model_id,v.rule_id,v.cutoff FROM capture_rounds r JOIN capture_v2_rounds v ON v.round_id=r.id WHERE r.id=?", (round_id,)).fetchone()
+        row = db.execute("SELECT r.*,v.playback_state,v.playback_version,v.playback_job_id,v.finished_at,v.model_id,v.rule_id,v.cutoff,d.device_id AS device_id FROM capture_rounds r JOIN capture_v2_rounds v ON v.round_id=r.id LEFT JOIN capture_v2_round_devices d ON d.round_id=r.id WHERE r.id=?", (round_id,)).fetchone()
         require(row is not None, "not_found", "Whole-record round not found", 404)
         return row
 
@@ -274,7 +320,8 @@ class CaptureV2:
 
     def public_round(self, row, *, include_location=False):
         value = self.service._round_view(row)
-        value.update(protocol=PROTOCOL,signal=self.info_signal(),playback={"state":row["playback_state"],"version":row["playback_version"],"finished_at":row["finished_at"]})
+        dev = row["device_id"] if "device_id" in row.keys() and row["device_id"] in self.config.capture_v2_device_ids else self.config.capture_v2_device_id
+        value.update(protocol=PROTOCOL,signal=self.info_signal(),device_id=dev,playback={"state":row["playback_state"],"version":row["playback_version"],"finished_at":row["finished_at"]})
         if include_location:
             value["location"] = {
                 "lecturer_captured": self._has_lecturer_location(row["id"]),
@@ -440,7 +487,7 @@ class CaptureV2:
                 "max_seconds":row["max_seconds"],"received_chunks":[{"index":c["chunk_index"],"bytes":c["n"]} for c in db.execute("SELECT chunk_index,length(data) AS n FROM capture_v2_chunks WHERE recording_id=? ORDER BY chunk_index", (row["id"],)).fetchall()],
                 "capture":capture}
 
-    def prepare(self, actor, lesson_id, *, location=None):
+    def prepare(self, actor, lesson_id, *, location=None, device_id=None):
         self.guard()
         parsed_loc = parse_location(location)
         with self.store.transaction() as db:
@@ -448,6 +495,7 @@ class CaptureV2:
             user=self.service._authorized(db,actor,{"admin","lecturer"});lesson=self.service._lesson(db,lesson_id)
             self.service._class(db,lesson["class_id"],user)
             require(lesson["state"]=="open","lesson_closed","Open a new lesson first",409)
+            target_device = self._resolve_device_id(device_id, db=db)
             # Close orphaned V1 rounds left open before V2 was enabled so V2 prepare is never wedged.
             orphan_v1 = db.execute("SELECT r.id FROM capture_rounds r LEFT JOIN capture_v2_rounds v ON v.round_id=r.id WHERE r.lesson_id=? AND r.state!='closed' AND v.round_id IS NULL", (lesson_id,)).fetchall()
             if orphan_v1:
@@ -464,6 +512,7 @@ class CaptureV2:
             rid=uuid.uuid4().hex;now=self.clock()
             db.execute("INSERT INTO capture_rounds(id,lesson_id,private_code,state,created_at,expires_at,playback_mode,created_by) VALUES(?,?,?,'prepared',?,?,'pi_alsa',?)",(rid,lesson_id,code,now,now+self.config.capture_v2_wait_seconds,user["id"]))
             db.execute("INSERT INTO capture_v2_rounds VALUES(?,'unclaimed',0,NULL,NULL,?,?,?)", (rid,self.config.capture_v2_model_id,self.config.capture_v2_rule_id,self.config.capture_v2_min_score_raw))
+            db.execute("INSERT INTO capture_v2_round_devices(round_id,device_id) VALUES(?,?) ON CONFLICT(round_id) DO UPDATE SET device_id=excluded.device_id", (rid, target_device))
             self._save_round_location(rid, parsed_loc, now)
             self.service._audit(db,user["id"],"prepare_v2_round",rid,"Fresh bounded whole-record round prepared")
             return {"round":self.public_round(self.round_row(db,rid), include_location=True),"server_time":self.clock()}
@@ -608,7 +657,8 @@ class CaptureV2:
         # therefore commit together without a second browser request or lock.
         now=self.clock()
         require(row["state"]=="prepared" and row["expires_at"]>now,"round_not_prepared","Use a fresh prepared round",409)
-        device=db.execute("SELECT * FROM cloud_v2_devices WHERE id=?",(self.config.capture_v2_device_id,)).fetchone()
+        target_device = self._round_device_id(db, row["id"])
+        device=db.execute("SELECT * FROM cloud_v2_devices WHERE id=?",(target_device,)).fetchone()
         require(device and device["seen_at"]>now-20 and device["runtime_ready"] and device["speaker_ready"],"pi_unavailable","Verified Pi and speaker adapter must be ready",503)
         eligible=db.execute("SELECT a.user_id FROM capture_attempts a JOIN capture_v2_recordings r ON r.id=a.id JOIN capture_readiness q ON q.round_id=a.round_id AND q.user_id=a.user_id JOIN users u ON u.id=a.user_id JOIN enrolments e ON e.student_id=u.id WHERE a.round_id=? AND r.state='recording' AND r.recording_deadline>? AND q.ready_until>? AND q.generation=u.generation AND u.active=1 AND e.class_id=?",(row["id"],now,now,lesson["class_id"])).fetchall()
         require(eligible,"not_ready","No fresh, storage-reserved microphone is ready",409)
@@ -655,14 +705,37 @@ class CaptureV2:
                     self._ignored_recordings.pop(round_id, None)
             return {"round": self.public_round(row, include_location=True), "server_time": self.clock()}
 
-    def play(self,actor,round_id,*,location=None):
+    def set_round_device(self, actor, round_id, device_id):
+        self.guard()
+        with self.store.transaction() as db:
+            target_device = self._resolve_device_id(device_id, db=db)
+            row, lesson = self.teacher(db, actor, round_id)
+            self.service._open_round(row, lesson)
+            require(row["state"] in {"prepared", "started"} and row["playback_state"] == "unclaimed", "playback_already_claimed", "Cannot change classroom Pi after playback starts", 409)
+            db.execute("INSERT INTO capture_v2_round_devices(round_id,device_id) VALUES(?,?) ON CONFLICT(round_id) DO UPDATE SET device_id=excluded.device_id", (round_id, target_device))
+            return {"round": self.public_round(self.round_row(db, round_id), include_location=True), "server_time": self.clock()}
+
+    def play(self,actor,round_id,*,location=None,device_id=None):
         self.guard()
         parsed_loc = parse_location(location)
         with self.store.transaction() as db:
             row,lesson=self.teacher(db,actor,round_id);self.service._open_round(row,lesson)
+            if device_id is not None:
+                target_device = self._resolve_device_id(device_id, db=db)
+                if target_device != self._round_device_id(db, round_id):
+                    require(row["playback_state"] == "unclaimed", "playback_already_claimed", "Cannot change classroom Pi after playback starts", 409)
+                    db.execute("INSERT INTO capture_v2_round_devices(round_id,device_id) VALUES(?,?) ON CONFLICT(round_id) DO UPDATE SET device_id=excluded.device_id", (round_id, target_device))
+                    row = self.round_row(db, round_id)
+            else:
+                target_device = self._round_device_id(db, round_id)
             if row["state"]=="prepared":
                 self._start_prepared(db,row,lesson)
                 row=self.round_row(db,round_id)
+            else:
+                require(row["state"]=="started" and row["playback_state"]=="unclaimed","playback_already_claimed","This broadcast cannot be replayed",409)
+                now_chk = self.clock()
+                dev_chk = db.execute("SELECT * FROM cloud_v2_devices WHERE id=?", (target_device,)).fetchone()
+                require(dev_chk and dev_chk["seen_at"] > now_chk - 20 and dev_chk["runtime_ready"] and dev_chk["speaker_ready"], "pi_unavailable", "Verified Pi and speaker adapter must be ready", 503)
             require(row["state"]=="started" and row["playback_state"]=="unclaimed","playback_already_claimed","This broadcast cannot be replayed",409)
             # A one-use broadcast must fit before every admitted microphone's
             # hard stop, including dispatch/playback ACK budget and the real tail.
@@ -674,6 +747,7 @@ class CaptureV2:
             require(all(rec["recording_deadline"]>now+22+self.config.capture_v2_tail_seconds for rec in cohort),"recording_window_too_short","The admitted recording window ended while preparing playback; close the round and prepare a new one",409)
             self._save_round_location(round_id, parsed_loc, now)
             db.execute("INSERT INTO cloud_v2_jobs(id,kind,round_id,state,created_at,dispatch_by,deadline,payload,audio_sha256,size_bytes,sample_rate) VALUES(?,'playback',?,'queued',?,?,?,?,?,?,32000)",(jid,round_id,now,now+5,now+22,audio,digest(audio),len(audio)))
+            db.execute("INSERT INTO cloud_v2_job_devices(job_id,target_device_id,leased_device_id) VALUES(?,?,NULL) ON CONFLICT(job_id) DO UPDATE SET target_device_id=excluded.target_device_id", (jid, target_device))
             db.execute("UPDATE capture_rounds SET playback_claimed_at=? WHERE id=?",(now,round_id))
             db.execute("UPDATE capture_v2_rounds SET playback_state='queued',playback_version=playback_version+1,playback_job_id=? WHERE round_id=?",(jid,round_id))
             return {"round":self.public_round(self.round_row(db,round_id), include_location=True),"server_time":now}
@@ -792,7 +866,9 @@ class CaptureV2:
                 now=self.clock();receipt=token();size=44+manifest["sample_count"]*2; job=uuid.uuid4().hex
                 db.execute("UPDATE capture_v2_recordings SET state='queued',reserved_bytes=?,signature_hash=?,pcm_sha256=?,wav_sha256=?,total_bytes=?,updated_at=? WHERE id=?",(size,signature_hash,pcm_hash.hexdigest(),wav_hash.hexdigest(),size,now,rid))
                 db.execute("UPDATE capture_attempts SET status='queued',sample_rate=?,sample_count=?,pcm_sha256=?,wav_hash=?,signature_hash=?,challenge_id=?,nonce_payload=?,proof_expires_at=?,received_at=?,receipt_token=?,receipt_expires_at=? WHERE id=?",(rec["sample_rate"],manifest["sample_count"],pcm_hash.hexdigest(),wav_hash.hexdigest(),signature_hash,rec["challenge_id"],rec["challenge_payload"],rec["challenge_expires"],now,receipt,now+900,rid))
+                target_device = self._round_device_id(db, rec["round_id"])
                 db.execute("INSERT INTO cloud_v2_jobs(id,kind,round_id,recording_id,state,created_at,dispatch_by,deadline,audio_sha256,size_bytes,sample_rate) VALUES(?,'infer',?,?,'queued',?,?,?,?,?,?)",(job,rec["round_id"],rid,now,now+900,now+900,wav_hash.hexdigest(),size,rec["sample_rate"]))
+                db.execute("INSERT INTO cloud_v2_job_devices(job_id,target_device_id,leased_device_id) VALUES(?,?,NULL) ON CONFLICT(job_id) DO UPDATE SET target_device_id=excluded.target_device_id", (job, target_device))
                 return self.receipt(db,db.execute("SELECT * FROM capture_v2_recordings WHERE id=?",(rid,)).fetchone(),False)
         finally:self.seal_slots.release()
 
@@ -822,7 +898,7 @@ class CaptureV2:
         db.execute("DELETE FROM capture_v2_chunks WHERE recording_id=?",(rid,))
 
     def identity(self,value):
-        require(isinstance(value,dict) and value.get("device_id")==self.config.capture_v2_device_id and isinstance(value.get("session_id"),str) and ID.fullmatch(value["session_id"]),"pi_identity","Wrong classroom worker identity",403)
+        require(isinstance(value,dict) and isinstance(value.get("device_id"),str) and value["device_id"] in self.config.capture_v2_device_ids and isinstance(value.get("session_id"),str) and ID.fullmatch(value["session_id"]),"pi_identity","Wrong classroom worker identity",403)
 
     def register(self,value):
         self.identity(value); runtime=value.get("runtime")
@@ -836,18 +912,29 @@ class CaptureV2:
 
     def next_job(self,value):
         self.register(value)
+        dev_id = value["device_id"]
         with self.store.transaction() as db:
-            device=db.execute("SELECT * FROM cloud_v2_devices WHERE id=?",(value["device_id"],)).fetchone()
+            device=db.execute("SELECT * FROM cloud_v2_devices WHERE id=?",(dev_id,)).fetchone()
             if not device["runtime_ready"]:return {"job":None,"server_time":self.clock()}
             now=self.clock()
-            job=db.execute("SELECT * FROM cloud_v2_jobs WHERE state='queued' AND deadline>? AND (kind='infer' OR (?=1 AND dispatch_by>?)) ORDER BY CASE WHEN kind='playback' THEN 0 ELSE 1 END,created_at,id LIMIT 1",(now,device["speaker_ready"],now)).fetchone()
+            job=db.execute("SELECT j.* FROM cloud_v2_jobs j LEFT JOIN cloud_v2_job_devices jd ON jd.job_id=j.id WHERE j.state='queued' AND j.deadline>? AND (j.kind='infer' OR (?=1 AND j.dispatch_by>? AND (jd.target_device_id IS NULL OR jd.target_device_id=?))) ORDER BY CASE WHEN j.kind='playback' THEN 0 ELSE 1 END,CASE WHEN jd.target_device_id=? THEN 0 ELSE 1 END,j.created_at,j.id LIMIT 1",(now,device["speaker_ready"],now,dev_id,dev_id)).fetchone()
             if not job:return {"job":None,"server_time":self.clock()}
             lease=token();until=min(job["deadline"],self.clock()+90)
             db.execute("UPDATE cloud_v2_jobs SET state='leased',lease_hash=?,lease_until=?,session_id=? WHERE id=?",(digest(lease),until,value["session_id"],job["id"]))
+            db.execute("INSERT INTO cloud_v2_job_devices(job_id,target_device_id,leased_device_id) VALUES(?,NULL,?) ON CONFLICT(job_id) DO UPDATE SET leased_device_id=excluded.leased_device_id",(job["id"],dev_id))
             if job["kind"]=="playback":db.execute("UPDATE capture_v2_rounds SET playback_state='playing',playback_version=playback_version+1 WHERE round_id=?",(job["round_id"],))
             else:
                 db.execute("UPDATE capture_v2_recordings SET state='processing' WHERE id=?",(job["recording_id"],));db.execute("UPDATE capture_attempts SET status='processing' WHERE id=?",(job["recording_id"],))
             return {"job":{"job_id":job["id"],"kind":job["kind"],"lease":lease,"deadline":job["deadline"],"lease_until":until,"dispatch_by":job["dispatch_by"],"server_time":self.clock(),"audio":{"size_bytes":job["size_bytes"],"sha256":job["audio_sha256"],"sample_rate":job["sample_rate"],"download_path":"/bridge/v2/jobs/"+job["id"]+"/audio","chunk_bytes":CHUNK_BYTES}},"server_time":self.clock()}
+
+    def leased_device_id(self, job_id, session_id, lease):
+        if not (isinstance(job_id, str) and ID.fullmatch(job_id) and isinstance(session_id, str) and ID.fullmatch(session_id) and isinstance(lease, str) and 1 <= len(lease) <= 128):
+            return None
+        with self.store.connection() as db:
+            job = db.execute("SELECT j.session_id,j.lease_hash,jd.target_device_id,jd.leased_device_id FROM cloud_v2_jobs j LEFT JOIN cloud_v2_job_devices jd ON jd.job_id=j.id WHERE j.id=?", (job_id,)).fetchone()
+            if not job or job["session_id"] != session_id or not job["lease_hash"] or not hmac.compare_digest(job["lease_hash"], digest(lease)):
+                return None
+            return job["leased_device_id"] or job["target_device_id"] or self.config.capture_v2_device_id
 
     def leased(self,db,job_id,session_id,lease,*,completed=False):
         require(isinstance(job_id,str) and ID.fullmatch(job_id) and isinstance(session_id,str) and ID.fullmatch(session_id) and isinstance(lease,str) and 1<=len(lease)<=128,"pi_lease","Invalid worker lease identity",403)
@@ -855,7 +942,9 @@ class CaptureV2:
         require(job and isinstance(lease,str) and job["session_id"]==session_id and job["lease_hash"] and hmac.compare_digest(job["lease_hash"],digest(lease)),"pi_lease","Job is not leased to this worker",403)
         require((completed and job["state"]=="completed") or (job["state"]=="leased" and job["deadline"]>self.clock() and job["lease_until"]>self.clock()),"pi_expired","Job lease expired",409)
         if job["state"]!="completed":
-            device=db.execute("SELECT * FROM cloud_v2_devices WHERE id=?",(self.config.capture_v2_device_id,)).fetchone()
+            jd = db.execute("SELECT target_device_id,leased_device_id FROM cloud_v2_job_devices WHERE job_id=?", (job["id"],)).fetchone()
+            lease_dev = (jd["leased_device_id"] or jd["target_device_id"]) if jd and (jd["leased_device_id"] or jd["target_device_id"]) else self.config.capture_v2_device_id
+            device=db.execute("SELECT * FROM cloud_v2_devices WHERE id=?",(lease_dev,)).fetchone()
             require(device and device["session_id"]==session_id and device["seen_at"]>self.clock()-20,"pi_session","Worker session is no longer current",409)
         return job
 

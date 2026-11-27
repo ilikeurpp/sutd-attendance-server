@@ -89,20 +89,28 @@
     if (student) panelHeading.append(attendance);
     const stageRow = node("div", undefined, "capture-stage-row"), icon = node("span", undefined, "capture-state-icon");
     icon.setAttribute("aria-hidden", "true"); icon.hidden = true; stageRow.append(icon, stage);
+    const piPicker = node("div", undefined, "capture-pi-picker");
+    piPicker.hidden = true;
     const controls = node("div", undefined, "actions"), progress = node("progress"), progressLabel = node("p", "", "recording-progress-label");
     progress.max = 330; progress.value = 0; progress.setAttribute("aria-label", student ? "Recording duration or upload progress" : "Ready participants");
-    panel.append(panelHeading, stageRow, detail, progress, progressLabel, controls, result);
+    panel.append(panelHeading, stageRow, detail, progress, progressLabel, piPicker, controls, result);
     ctx.host.replaceChildren(header, panel);
     if ("inert" in ctx.host) ctx.host.inert = false;
-    const ui = { panel, stage, icon, detail, controls, result, progress, progressLabel, attendance, session, hub };
+    const ui = { panel, stage, icon, detail, piPicker, controls, result, progress, progressLabel, attendance, session, hub };
     showHeader(ui, lesson, info);
     return ui;
   }
   function showHeader(ui, lesson, info) {
-    const closed = lesson.state === "closed", online = info.runtime?.available === true;
+    const closed = lesson.state === "closed", devices = Array.isArray(info.runtime?.devices) ? info.runtime.devices : [];
+    const online = info.runtime?.available === true;
     setText(ui.session, closed ? "Closed" : "Open");
     ui.session.className = `status ${closed ? "capture-closed" : "capture-open"}`;
-    setText(ui.hub, online ? "Pi online" : "Pi offline");
+    if (devices.length > 1) {
+      const onlineCount = devices.filter(d => d.available).length;
+      setText(ui.hub, onlineCount > 0 ? `${onlineCount}/${devices.length} Pis online` : "Pis offline");
+    } else {
+      setText(ui.hub, online ? "Pi online" : "Pi offline");
+    }
     ui.hub.className = `status ${online ? "capture-hub-online" : "capture-hub-offline"}`;
     ui.hub.hidden = closed;
   }
@@ -461,8 +469,14 @@
     const ui = shell(ctx, lesson, false, info), accountId = ctx.account().id, tracker = new E.RoundTracker();
     const followCurrentSession = lesson.state === "open";
     let alive = true, loaded = false, round = null, students = [], attendance = null, pollBusy = false, actionBusy = false, giveLocationBusy = false, locationPostBusy = false, ignoreLocationBusy = false, mutationVersion = 0, closedLiveSession = false;
-    let lastRosterSignature = "", pollError = false, rosterScrollingUntil = 0;
+    let lastRosterSignature = "", lastPiSignature = "", selectedDeviceId = "", pollError = false, rosterScrollingUntil = 0;
     const active = () => alive && ctx.current() && ctx.account()?.id === accountId;
+    const piLabel = node("label", "Classroom Pi", "capture-pi-label");
+    const piSelect = node("select", undefined, "capture-pi-select");
+    piSelect.id = "capture-v2-pi-select";
+    piLabel.setAttribute?.("for", piSelect.id);
+    piSelect.addEventListener("change", changeDevice);
+    ui.piPicker.append(piLabel, piSelect);
     const prepare = button("Prepare round", prepareRound, "primary");
     const giveLocation = button("Give location", shareLocation, "secondary");
     const ignoreLocation = button("Ignore location", disableLocation, "secondary");
@@ -479,21 +493,39 @@
     const sessionActions = node("div", undefined, "actions capture-session-actions");
     ui.controls.append(prepare, giveLocation, ignoreLocation, close, play); sessionActions.append(back, csv, closeSession);
     ui.panel.append(roster, counts, sessionActions); ui.progress.hidden = ui.progressLabel.hidden = true;
+    function resolvedDeviceId(devices) {
+      if (!devices.length) return "";
+      if (round && round.state !== "closed" && round.device_id && devices.some(d => d.id === round.device_id)) {
+        selectedDeviceId = round.device_id;
+        return selectedDeviceId;
+      }
+      if (!selectedDeviceId || !devices.some(d => d.id === selectedDeviceId)) {
+        const best = devices.find(d => d.speaker_available) || devices.find(d => d.available) || devices[0];
+        selectedDeviceId = best.id;
+      }
+      return selectedDeviceId;
+    }
+    function deviceLabel(dev) {
+      if (dev.available && dev.speaker_available) return `${dev.id} (online, speaker ready)`;
+      if (dev.available) return `${dev.id} (online, no speaker)`;
+      return `${dev.id} (offline)`;
+    }
     function show() {
       if (!active()) return;
       showHeader(ui, lesson, info);
       const sessionClosed = lesson.state !== "open";
+      const devices = Array.isArray(info.runtime?.devices) ? info.runtime.devices : [];
       back.hidden = typeof ctx.backToSessions !== "function";
       closeSession.hidden = sessionClosed || typeof ctx.closeSession !== "function";
       if (closedLiveSession) {
         lastRosterSignature = "";
-        prepare.hidden = giveLocation.hidden = ignoreLocation.hidden = play.hidden = close.hidden = true;
+        ui.piPicker.hidden = prepare.hidden = giveLocation.hidden = ignoreLocation.hidden = play.hidden = close.hidden = true;
         showStage(ui, "Session closed"); setText(ui.detail, ""); ui.detail.hidden = true;
         setText(ui.result, ""); setText(counts, "");
         roster.replaceChildren(); return;
       }
       if (!loaded) {
-        prepare.hidden = giveLocation.hidden = ignoreLocation.hidden = play.hidden = close.hidden = true;
+        ui.piPicker.hidden = prepare.hidden = giveLocation.hidden = ignoreLocation.hidden = play.hidden = close.hidden = true;
         showStage(ui, "Checking the round…", "loading");
         setText(ui.detail, ""); ui.detail.hidden = true;
         return;
@@ -501,6 +533,25 @@
       const playback = round?.playback?.state || "unclaimed", ready = students.filter(user => user.ready).length;
       const soundEnabled = info.enabled && info.configured;
       const locationIgnored = Boolean(round?.location?.location_ignored);
+      const multiPi = devices.length > 1;
+      const targetDeviceId = resolvedDeviceId(devices);
+      ui.piPicker.hidden = sessionClosed || !soundEnabled || !multiPi || Boolean(round && round.state === "closed");
+      if (multiPi) {
+        const piSig = devices.map(d => `${d.id}:${d.available ? 1 : 0}:${d.speaker_available ? 1 : 0}`).join(";");
+        if (piSig !== lastPiSignature) {
+          lastPiSignature = piSig;
+          piSelect.replaceChildren(...devices.map(dev => {
+            const opt = node("option", deviceLabel(dev));
+            opt.value = dev.id;
+            return opt;
+          }));
+        }
+        piSelect.value = targetDeviceId;
+        piSelect.disabled = actionBusy || ignoreLocationBusy || locationPostBusy || Boolean(round && playback !== "unclaimed");
+      }
+      const selectedDev = multiPi ? devices.find(d => d.id === targetDeviceId) : null;
+      const targetAvailable = selectedDev ? selectedDev.available : info.runtime?.available;
+      const targetSpeaker = selectedDev ? selectedDev.speaker_available : info.runtime?.speaker_available;
       prepare.hidden = sessionClosed || Boolean(round && round.state !== "closed"); prepare.disabled = actionBusy || !soundEnabled;
       giveLocation.hidden = !round || round.state === "closed" || playback !== "unclaimed" || sessionClosed || !soundEnabled;
       giveLocation.disabled = actionBusy || giveLocationBusy || ignoreLocationBusy;
@@ -508,7 +559,7 @@
       ignoreLocation.disabled = actionBusy || giveLocationBusy || ignoreLocationBusy || locationIgnored;
       setText(ignoreLocation, locationIgnored ? "Location ignored" : "Ignore location");
       play.hidden = !round || round.state === "closed" || playback !== "unclaimed" || sessionClosed;
-      play.disabled = actionBusy || ignoreLocationBusy || locationPostBusy || !soundEnabled || !info.runtime?.available || info.runtime?.speaker_available === false || (round?.state === "prepared" && !ready);
+      play.disabled = actionBusy || ignoreLocationBusy || locationPostBusy || !soundEnabled || !targetAvailable || targetSpeaker === false || (round?.state === "prepared" && !ready);
       close.hidden = !round || round.state === "closed" || sessionClosed; close.disabled = actionBusy || ignoreLocationBusy || locationPostBusy;
       const states = { unclaimed: `${ready} of ${students.length} ready`, queued: "Waiting for playback…", playing: "Playing sound…",
         completed: "Sound finished", failed: "Playback failed", uncertain: "Playback unconfirmed" };
@@ -518,9 +569,15 @@
       let detail = "";
       if (!sessionClosed && ["failed", "uncertain"].includes(playback)) detail = "Cancel this round before trying again.";
       else if (!play.hidden && play.disabled && !actionBusy && soundEnabled) {
-        if (!info.runtime?.available) detail = "Pi worker is offline.";
-        else if (info.runtime?.speaker_available === false) detail = "No Pi speaker detected.";
-        else if (round?.state === "prepared" && !ready) detail = "Waiting for at least one ready student.";
+        if (multiPi && selectedDev) {
+          if (!targetAvailable) detail = `Classroom Pi "${selectedDev.id}" is offline.`;
+          else if (targetSpeaker === false) detail = `No speaker detected on "${selectedDev.id}".`;
+          else if (round?.state === "prepared" && !ready) detail = "Waiting for at least one ready student.";
+        } else {
+          if (!targetAvailable) detail = "Pi worker is offline.";
+          else if (targetSpeaker === false) detail = "No Pi speaker detected.";
+          else if (round?.state === "prepared" && !ready) detail = "Waiting for at least one ready student.";
+        }
       }
       setText(ui.detail, detail); ui.detail.hidden = !detail;
       const totals = attendance?.counts;
@@ -562,11 +619,31 @@
         if (prevScroll) roster.scrollLeft = prevScroll;
       }
     }
+    async function changeDevice() {
+      const devices = Array.isArray(info.runtime?.devices) ? info.runtime.devices : [];
+      const nextId = piSelect.value;
+      if (!active() || !devices.some(d => d.id === nextId)) return;
+      selectedDeviceId = nextId;
+      if (!round || round.state === "closed" || round.playback?.state !== "unclaimed") { show(); return; }
+      if (actionBusy || ignoreLocationBusy || locationPostBusy || round.device_id === nextId) { show(); return; }
+      mutationVersion += 1; actionBusy = true; show();
+      try {
+        const data = await ctx.request(`/api/v2/lecturer/rounds/${round.id}/device`, "POST", { device_id: nextId });
+        mutationVersion += 1;
+        if (active() && data?.round) { round = tracker.update(data.round); await poll(); }
+      } catch (error) {
+        if (active()) ctx.notify(error.message, "error");
+      } finally {
+        actionBusy = false; if (active()) show();
+      }
+    }
     async function prepareRound() {
       if (!active() || actionBusy) return;
       mutationVersion += 1; actionBusy = true; show();
       try {
-        const data = await ctx.request(`/api/v2/lecturer/lessons/${lesson.id}/rounds`, "POST", {});
+        const devices = Array.isArray(info.runtime?.devices) ? info.runtime.devices : [];
+        const payload = devices.length > 1 && selectedDeviceId ? { device_id: selectedDeviceId } : {};
+        const data = await ctx.request(`/api/v2/lecturer/lessons/${lesson.id}/rounds`, "POST", payload);
         mutationVersion += 1;
         if (active()) { round = tracker.update(data.round); await poll(); }
       } catch (error) {
@@ -617,7 +694,10 @@
       try {
         // Admission and Pi dispatch are one server command. Leaving the view
         // after it is accepted cannot suppress a separate playback request.
-        const data = await ctx.request(`/api/v2/lecturer/rounds/${round.id}/play-on-hub`, "POST", {}, { keepalive: true });
+        const devices = Array.isArray(info.runtime?.devices) ? info.runtime.devices : [];
+        const targetId = devices.length > 1 ? resolvedDeviceId(devices) : "";
+        const payload = targetId ? { device_id: targetId } : {};
+        const data = await ctx.request(`/api/v2/lecturer/rounds/${round.id}/play-on-hub`, "POST", payload, { keepalive: true });
         mutationVersion += 1;
         if (!active()) return; round = tracker.update(data.round);
         ctx.notify("Playback requested.", "success");

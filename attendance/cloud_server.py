@@ -21,7 +21,7 @@ from .db import Store
 from .security import AppError
 
 
-def create_cloud_app(config=None, *, bridge_token=None, worker_autostart=True):
+def create_cloud_app(config=None, *, bridge_token=None, bridge_tokens=None, worker_autostart=True):
     config = config or AppConfig.from_env()
     if not config.database_url and not config.development_http:
         raise ValueError("Heroku requires its managed DATABASE_URL; local SQLite is not durable cloud storage")
@@ -32,8 +32,9 @@ def create_cloud_app(config=None, *, bridge_token=None, worker_autostart=True):
     if os.environ.get("WEB_CONCURRENCY", "1") != "1":
         raise ValueError("This prototype requires exactly one web process")
     store = Store(config)
-    bridge = PiBridge(store, bridge_token or os.environ.get("ATTENDANCE_BRIDGE_TOKEN", ""),
-                      os.environ.get("ATTENDANCE_PI_DEVICE_ID", "pi-classroom-01"))
+    raw_device_tokens = bridge_tokens if bridge_tokens is not None else os.environ.get("ATTENDANCE_BRIDGE_TOKENS", "")
+    bridge = PiBridge(store, bridge_token if bridge_token is not None else os.environ.get("ATTENDANCE_BRIDGE_TOKEN", ""),
+                      config.capture_v2_device_id, device_tokens=raw_device_tokens)
     portal = create_app(config, capture_runtime=RemoteRuntime(bridge), hub_player=RemotePlayer(bridge),
                         worker_autostart=worker_autostart)
 
@@ -81,7 +82,7 @@ def create_cloud_app(config=None, *, bridge_token=None, worker_autostart=True):
             raise AppError(403, "pi_host", "Use the configured HTTPS portal")
         if request.headers.get("origin") is not None or request.headers.get("sec-fetch-site") is not None:
             raise AppError(403, "pi_native_only", "This endpoint is for the installed Pi worker")
-        if not bridge.authorized(request.headers.get("authorization")):
+        if not bridge.any_token_authorized(request.headers.get("authorization")):
             raise AppError(401, "pi_authentication", "Pi worker authentication failed")
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
             raise AppError(415, "pi_json", "Worker requests require JSON")
@@ -102,9 +103,11 @@ def create_cloud_app(config=None, *, bridge_token=None, worker_autostart=True):
             value = json.loads(raw, parse_constant=invalid_constant)
             if not isinstance(value, dict):
                 raise ValueError("Expected JSON object")
-            return value
         except (ValueError, UnicodeError, asyncio.TimeoutError):
             raise AppError(422, "pi_json", "Invalid worker JSON") from None
+        if not bridge.authorized_for(request.headers.get("authorization"), value.get("device_id") if isinstance(value.get("device_id"), str) else None):
+            raise AppError(401, "pi_authentication", "Pi worker authentication failed")
+        return value
 
     def response(value):
         return JSONResponse(value, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
@@ -134,7 +137,7 @@ def create_cloud_app(config=None, *, bridge_token=None, worker_autostart=True):
         return response(await run_in_threadpool(bridge.complete, value))
 
     from .bridge_v2_api import install_bridge_routes
-    install_bridge_routes(app, portal.state.capture_v2, bridge._secret, worker_body)
+    install_bridge_routes(app, portal.state.capture_v2, bridge._secret, worker_body, device_tokens=bridge._device_tokens)
     app.mount("/", portal)
     return app
 

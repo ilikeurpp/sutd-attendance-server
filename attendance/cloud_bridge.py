@@ -26,9 +26,26 @@ def packed(value):
     return json.dumps(value, allow_nan=False, separators=(",", ":"), sort_keys=True)
 
 
+def parse_bridge_tokens(raw):
+    if not raw:
+        return {}
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, dict):
+        raise ValueError("ATTENDANCE_BRIDGE_TOKENS must be a JSON object mapping device_id to token")
+    parsed = {}
+    for dev_id, tok in data.items():
+        if not isinstance(dev_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", dev_id):
+            raise ValueError("Invalid device ID in ATTENDANCE_BRIDGE_TOKENS")
+        if not isinstance(tok, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", tok):
+            raise ValueError("Invalid token in ATTENDANCE_BRIDGE_TOKENS")
+        parsed[dev_id] = tok
+    return parsed
+
+
 class PiBridge:
-    def __init__(self, store, secret, device_id="pi-classroom-01", clock=time.time):
-        if not isinstance(secret, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", secret):
+    def __init__(self, store, secret, device_id="pi-classroom-01", clock=time.time, *, device_tokens=None):
+        self._device_tokens = parse_bridge_tokens(device_tokens)
+        if not isinstance(secret, str) or (secret == "" and not self._device_tokens) or (secret != "" and not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", secret)):
             raise ValueError("Set ATTENDANCE_BRIDGE_TOKEN to a separate random 256-bit installation token")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", device_id):
             raise ValueError("Invalid bridge device ID")
@@ -46,8 +63,31 @@ class PiBridge:
                 lease_hash TEXT, result_json TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS cloud_pi_pending ON cloud_pi_jobs(device_id,status,created_at)")
 
-    def authorized(self, authorization):
-        return isinstance(authorization, str) and hmac.compare_digest(authorization.encode("utf-8"), ("Bearer " + self._secret).encode("ascii"))
+    def authorized(self, authorization, device_id=None):
+        if device_id is not None:
+            return self.authorized_for(authorization, device_id)
+        if self._device_tokens:
+            return self.any_token_authorized(authorization)
+        return bool(self._secret and isinstance(authorization, str) and hmac.compare_digest(authorization.encode("utf-8"), ("Bearer " + self._secret).encode("ascii")))
+
+    def any_token_authorized(self, authorization):
+        if not isinstance(authorization, str):
+            return False
+        auth_bytes = authorization.encode("utf-8")
+        tokens = ([self._secret] if self._secret else []) + list(self._device_tokens.values())
+        ok = False
+        for tok in tokens:
+            if hmac.compare_digest(auth_bytes, ("Bearer " + tok).encode("ascii")):
+                ok = True
+        return ok
+
+    def authorized_for(self, authorization, device_id=None):
+        if not isinstance(authorization, str):
+            return False
+        expected = self._device_tokens.get(device_id, self._secret) if isinstance(device_id, str) else self._secret
+        if not expected:
+            return False
+        return hmac.compare_digest(authorization.encode("utf-8"), ("Bearer " + expected).encode("ascii"))
 
     def _cleanup(self, db):
         now = self.clock()

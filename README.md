@@ -52,7 +52,8 @@ not permit a different Host or a mismatched Origin header.
 | Name | Value |
 | --- | --- |
 | `ATTENDANCE_ORIGIN` | `https://sutd-attendance-bddd96522da2.herokuapp.com` |
-| `ATTENDANCE_PI_DEVICE_ID` | `pi-classroom-01` |
+| `ATTENDANCE_PI_DEVICE_ID` | Single ID (`pi-classroom-01`) or comma-separated list (`pi-classroom-01,pi-classroom-02`) |
+| `ATTENDANCE_BRIDGE_TOKENS` | Optional JSON map `{device_id: token}` overriding `ATTENDANCE_BRIDGE_TOKEN` per Pi |
 | `ATTENDANCE_CAPTURE_ENABLED` | `1` |
 | `ATTENDANCE_PLAYBACK_MODE` | `pi_alsa` |
 | `WEB_CONCURRENCY` | `1` |
