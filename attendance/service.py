@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import sqlite3
@@ -198,8 +199,103 @@ class AuthService:
             raise AppError(403, "forbidden", "This account cannot perform that action")
         return row
 
+    def _ensure_demo_lecturer(self, db):
+        preferred = os.environ.get("ATTENDANCE_DEMO_LECTURER_EMAIL", "").strip().lower()
+        if preferred:
+            row = db.execute("SELECT * FROM users WHERE login_name=? AND role='lecturer' AND active=1", (preferred,)).fetchone()
+            if row is not None:
+                return row
+        row = db.execute("SELECT * FROM users WHERE role='lecturer' AND active=1 ORDER BY created_at,id LIMIT 1").fetchone()
+        if row is not None:
+            return row
+
+        now = self.now()
+        lecturer_id = uuid.uuid4().hex
+        db.execute(
+            "INSERT INTO users(id,login_name,display_name,role,active,password_hash,generation,created_at,updated_at) VALUES(?,?,?,'lecturer',1,?,1,?,?)",
+            (lecturer_id, "lecturer@demo.local", "Demo Lecturer", self.dummy_hash, now, now),
+        )
+        demo_students = [
+            ("alex.tan@demo.local", "Alex Tan"),
+            ("priya.nair@demo.local", "Priya Nair"),
+            ("mei.wong@demo.local", "Mei Ling Wong"),
+            ("daniel.lim@demo.local", "Daniel Lim"),
+            ("rohan.patel@demo.local", "Rohan Patel"),
+        ]
+        student_ids = []
+        for email, name in demo_students:
+            existing = db.execute("SELECT id,role,active FROM users WHERE login_name=?", (email,)).fetchone()
+            if existing is not None:
+                if existing["role"] == "student" and existing["active"]:
+                    student_ids.append(existing["id"])
+                continue
+            sid = uuid.uuid4().hex
+            db.execute(
+                "INSERT INTO users(id,login_name,display_name,role,active,password_hash,generation,created_at,updated_at) VALUES(?,?,?,'student',1,?,1,?,?)",
+                (sid, email, name, self.dummy_hash, now, now),
+            )
+            student_ids.append(sid)
+
+        class_one_id = uuid.uuid4().hex
+        class_two_id = uuid.uuid4().hex
+        db.execute("INSERT INTO classes VALUES(?,?,?)", (class_one_id, "CS101 Introduction to Computing", lecturer_id))
+        db.execute("INSERT INTO classes VALUES(?,?,?)", (class_two_id, "AI204 Embedded Systems", lecturer_id))
+        for sid in student_ids:
+            db.execute("INSERT OR IGNORE INTO enrolments VALUES(?,?)", (class_one_id, sid))
+            db.execute("INSERT OR IGNORE INTO enrolments VALUES(?,?)", (class_two_id, sid))
+
+        open_lesson_id = uuid.uuid4().hex
+        closed_lesson_id = uuid.uuid4().hex
+        closed_at = now - 7200
+        db.execute(
+            "INSERT INTO lessons VALUES(?,?,?,'open',?,NULL,?)",
+            (open_lesson_id, class_one_id, "Week 8 Lecture", now - 300, lecturer_id),
+        )
+        db.execute(
+            "INSERT INTO lessons VALUES(?,?,?,'closed',?,?,?)",
+            (closed_lesson_id, class_one_id, "Week 7 Lecture", closed_at - 3600, closed_at, lecturer_id),
+        )
+        db.execute("INSERT INTO lesson_attendance_snapshots(lesson_id) VALUES(?)", (closed_lesson_id,))
+        for sid in student_ids:
+            db.execute("INSERT INTO lesson_attendance_roster(lesson_id,student_id) VALUES(?,?)", (closed_lesson_id, sid))
+
+        if len(student_ids) >= 5:
+            closed_round_id = uuid.uuid4().hex
+            db.execute(
+                "INSERT INTO capture_rounds(id,lesson_id,private_code,state,created_at,expires_at,started_at,upload_deadline,playback_claimed_at,playback_mode,created_by) VALUES(?,?,?,'closed',?,?,?,?,?,?,?)",
+                (closed_round_id, closed_lesson_id, "4819", closed_at - 3000, closed_at - 2700, closed_at - 2950, closed_at - 2500, closed_at - 2945, "pi_alsa", lecturer_id),
+            )
+            for idx in (0, 1):
+                db.execute(
+                    "INSERT INTO capture_attempts(id,round_id,user_id,browser_id,generation,session_id,status,received_at,result_json,created_at,completed_at) VALUES(?,?,?,?,?,?,'verified',?,?,?,?)",
+                    (uuid.uuid4().hex, closed_round_id, student_ids[idx], "demo-browser", 1, "demo-session", closed_at - 2900,
+                     '{"status":"verified","min_score_raw":0.94}', closed_at - 2940, closed_at - 2895),
+                )
+            db.execute(
+                "INSERT INTO capture_attempts(id,round_id,user_id,browser_id,generation,session_id,status,received_at,result_json,created_at,completed_at) VALUES(?,?,?,?,?,?,'not_verified',?,?,?,?)",
+                (uuid.uuid4().hex, closed_round_id, student_ids[2], "demo-browser", 1, "demo-session", closed_at - 2890,
+                 '{"status":"not_verified","reason":"Distance more than 200m","backend_decision_rule":{"geofence_reason":"Distance more than 200m"}}',
+                 closed_at - 2940, closed_at - 2885),
+            )
+            db.execute(
+                "INSERT INTO attendance_review_requests(lesson_id,student_id,requested_at,resolved_at) VALUES(?,?,?,NULL)",
+                (closed_lesson_id, student_ids[2], closed_at + 120),
+            )
+            db.execute(
+                "INSERT INTO audit(actor_id,action,target_id,reason,created_at) VALUES(?,?,?,?,?)",
+                (student_ids[2], "request_attendance_review", closed_lesson_id, "GPS drifted indoors; seated in front row", closed_at + 120),
+            )
+            db.execute(
+                "INSERT INTO attendance_decisions(lesson_id,student_id,present,reason,actor_id,recorded_at) VALUES(?,?,?,?,?,?)",
+                (closed_lesson_id, student_ids[3], 1, "Approved medical excuse", lecturer_id, closed_at + 300),
+            )
+
+        self._audit(db, lecturer_id, "demo_seed", lecturer_id, "Initialized demo lecturer workspace")
+        return self._user(db, lecturer_id)
+
     def bootstrap(self, browser_token=None, csrf_token=None, session_token=None):
         now = self.now()
+        cookies_extra = {}
         with self.store.transaction() as db:
             self._cleanup(db)
             browser = db.execute("SELECT * FROM browsers WHERE id=? AND expires_at>?", (digest(browser_token or ""), now)).fetchone()
@@ -212,20 +308,40 @@ class AuthService:
             else:
                 browser_id = browser["id"]
                 db.execute("UPDATE browsers SET expires_at=? WHERE id=?", (now + self.config.browser_seconds, browser_id))
-        actor = self.principal(session_token, {"id": browser_id}, required=False)
-        with self.store.connection() as db:
-            switch_lock = self._switch_lock(db, browser_id) if actor is None or actor.user["role"] == "student" else None
+
+            row = None
+            if isinstance(session_token, str) and len(session_token) == 43:
+                row = db.execute(
+                    "SELECT u.*,s.token_hash AS session_id,s.expires_at AS session_expires FROM sessions s JOIN users u ON u.id=s.user_id "
+                    "WHERE s.token_hash=? AND s.browser_id=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.active=1 AND s.generation=u.generation",
+                    (digest(session_token), browser_id, now),
+                ).fetchone()
+            if row is not None and row["role"] == "lecturer" and row["session_expires"] - now > 300:
+                actor = Principal(dict(row), row["session_id"], browser_id, row["session_expires"])
+            else:
+                lecturer = self._ensure_demo_lecturer(db)
+                db.execute("UPDATE sessions SET revoked_at=? WHERE browser_id=? AND revoked_at IS NULL", (now, browser_id))
+                raw_session = token()
+                expires = now + self.config.session_seconds
+                db.execute(
+                    "INSERT INTO sessions VALUES(?,?,?,?,?,?,NULL)",
+                    (digest(raw_session), lecturer["id"], browser_id, lecturer["generation"], now, expires),
+                )
+                actor = Principal(dict(lecturer), digest(raw_session), browser_id, expires)
+                cookies_extra["session"] = raw_session
+            switch_lock = None
         response = {"mode": "m2_capture" if self._capture_active() else "m1_foundation", **self.features(), "origin": self.config.origin,
-                    "email_login_enabled": True, "password_change_enabled": True,
-                    "email_change_enabled": True, "invitation_expires": False,
+                    "demo_lecturer_only": True,
+                    "email_login_enabled": False, "password_change_enabled": False,
+                    "email_change_enabled": False, "invitation_expires": False,
                     "account_switch_students_only": True,
-                    "account_switch_applies": actor.user["role"] == "student" if actor else bool(switch_lock),
-                    "password_reset_email_enabled": self.password_recovery.available,
+                    "account_switch_applies": False,
+                    "password_reset_email_enabled": False,
                     "key_namespace": "acoustic-attendance-v1", "csrf_token": csrf_token, "server_time": now,
-                    "user": self.user_view(actor.user) if actor else None,
-                    "session_expires_at": actor.expires_at if actor else None,
+                    "user": self.user_view(actor.user),
+                    "session_expires_at": actor.expires_at,
                     "account_switch_lock": switch_lock}
-        return response, {"browser": browser_token, "csrf": csrf_token}
+        return response, {"browser": browser_token, "csrf": csrf_token, **cookies_extra}
 
     def context(self, browser_token, csrf_cookie=None, csrf_header=None, *, mutation=False):
         if not isinstance(browser_token, str) or len(browser_token) != 43:

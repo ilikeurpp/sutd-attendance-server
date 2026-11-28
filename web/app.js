@@ -149,7 +149,7 @@
       workspaceContent.replaceChildren();
     }
     $("role-navigation").replaceChildren();
-    $("auth-view").hidden = false;
+    $("auth-view").hidden = true;
     $("renew-dialog").close();
     $("password-reset-dialog")?.close();
     window.AttendanceDraftTabs?.cancel();
@@ -196,7 +196,10 @@
           clearSession("The signed-in account changed. Refreshing your current account…");
           queueMicrotask(() => refreshContext());
         }
-        if (response.status === 401 && state.user && data.error?.code === "authentication_required") clearSession("Your sign-in expired. Please sign in again.");
+        if (response.status === 401 && state.user && data.error?.code === "authentication_required") {
+          if (state.boot?.demo_lecturer_only) queueMicrotask(() => refreshContext());
+          else clearSession("Your sign-in expired. Please sign in again.");
+        }
         const error = new Error(data.error?.message || "This action could not be completed.");
         error.code = data.error?.code;
         error.status = response.status;
@@ -274,6 +277,8 @@
     state.switchLock = data.account_switch_lock || null;
     $("auth-view").hidden = true;
     $("workspace").hidden = false;
+    const sessionTools = document.querySelector?.(".session-tools");
+    if (sessionTools) sessionTools.hidden = Boolean(state.boot?.demo_lecturer_only);
     $("role-label").textContent = data.user.role.toUpperCase();
     $("welcome-title").textContent = `Hello, ${data.user.display_name}`;
     $("workspace-subtitle").textContent = data.user.role === "admin" ? "Accounts and classes." : data.user.role === "lecturer" ? "Classes, attendance and student lists." : "Your classes and attendance.";
@@ -305,7 +310,12 @@
       if (revision !== state.revision) return false;
       $("connection-dot").className = "dot error";
       $("connection-text").textContent = "Unavailable";
-      message("auth-message", error.message, "error");
+      if ($("auth-view").hidden) {
+        $("workspace").hidden = false;
+        message("global-message", error.message, "error");
+      } else {
+        message("auth-message", error.message, "error");
+      }
       keyState();
       return false;
     }
@@ -363,6 +373,10 @@
     if (!state.user) return;
     const remaining = Math.max(0, Math.ceil(state.expires - (Date.now() / 1000 + state.clockOffset)));
     $("session-countdown").textContent = `${String(Math.floor(remaining / 60)).padStart(2, "0")}:${String(remaining % 60).padStart(2, "0")}`;
+    if (state.boot?.demo_lecturer_only) {
+      if (remaining <= 60 && !refreshPromise) refreshContext();
+      return;
+    }
     if (!remaining) { clearSession("Your sign-in expired. Please sign in again."); bootstrap(); }
   }
   function heading(title, copy, refresh) {

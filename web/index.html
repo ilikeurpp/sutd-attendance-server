@@ -20,7 +20,7 @@
     <div class="connection" hidden aria-live="polite"><span id="connection-dot" class="dot"></span><span id="connection-text">Connecting…</span></div>
   </header>
   <main>
-    <section id="auth-view" class="auth-layout">
+    <section id="auth-view" class="auth-layout" hidden>
       <div class="auth-card">
         <div class="auth-title"><h1>Welcome</h1><p>Use your email to continue.</p></div>
         <div class="tabs" role="tablist" aria-label="Account access">
@@ -50,7 +50,7 @@
     </section>
 
     <section id="workspace" class="workspace" hidden>
-      <div class="workspace-top"><div><span id="role-label" class="eyebrow"></span><h1 id="welcome-title">Your workspace</h1><p id="workspace-subtitle" class="muted"></p></div><div class="session-tools"><span class="session-clock">Sign-in <strong id="session-countdown">30:00</strong></span><span class="session-clock">Switch in <strong id="switch-countdown">Available</strong></span><button id="renew-button" class="secondary" type="button">Stay signed in</button><button id="logout-button" class="ghost" type="button">Sign out</button></div></div>
+      <div class="workspace-top"><div><span id="role-label" class="eyebrow"></span><h1 id="welcome-title">Your workspace</h1><p id="workspace-subtitle" class="muted"></p></div><div class="session-tools" hidden><span class="session-clock">Sign-in <strong id="session-countdown">30:00</strong></span><span class="session-clock">Switch in <strong id="switch-countdown">Available</strong></span><button id="renew-button" class="secondary" type="button">Stay signed in</button><button id="logout-button" class="ghost" type="button">Sign out</button></div></div>
       <div id="global-message" class="message" role="status" aria-live="polite" hidden></div>
       <div id="role-navigation" class="workspace-nav" aria-label="Workspace sections"></div>
       <div id="workspace-content"></div>

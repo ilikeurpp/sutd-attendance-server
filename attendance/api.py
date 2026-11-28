@@ -366,45 +366,32 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
                                            request.cookies.get(config.cookie_name("session")))
         response = JSONResponse(value)
         for purpose, raw in cookies.items():
-            set_cookie(response, purpose, raw, config.browser_seconds)
+            max_age = config.session_seconds if purpose == "session" else config.browser_seconds
+            set_cookie(response, purpose, raw, max_age)
         return response
+
+    def demo_disabled():
+        raise AppError(403, "demo_mode_disabled", "This demo opens directly into the lecturer workspace without sign-in or account changes")
 
     @app.post("/api/auth/challenge")
     def challenge(data: ChallengeInput, request: Request):
-        ctx = context(request)
-        current = checked_principal(request, ctx, required=False)
-        return service.challenge(ctx, data.model_dump(), current)
+        demo_disabled()
 
     @app.post("/api/enrollment/complete")
     def enrollment(data: EnrollmentInput, request: Request):
-        ctx = context(request)
-        checked_principal(request, ctx, required=False)
-        return service.complete_enrollment(ctx, data.model_dump(), ip(request), hash_deadline=request.state.hash_deadline)
-
-    def login_response(data, request, renew=False):
-        ctx = context(request)
-        checked_principal(request, ctx, required=False)
-        value, raw = service.authenticate(ctx, data.model_dump(), ip(request),
-                                          request.cookies.get(config.cookie_name("session")), reauthenticate=renew,
-                                          hash_deadline=request.state.hash_deadline)
-        response = JSONResponse(value)
-        set_cookie(response, "session", raw, math.ceil(value["expires_at"] - service.now()))
-        return response
+        demo_disabled()
 
     @app.post("/api/auth/login")
     def login(data: LoginInput, request: Request):
-        return login_response(data, request)
+        demo_disabled()
 
     @app.post("/api/auth/reauthenticate")
     def reauthenticate(data: LoginInput, request: Request):
-        return login_response(data, request, True)
+        demo_disabled()
 
     @app.post("/api/auth/logout")
     def logout(data: Input, request: Request):
-        value = service.logout(actor(request))
-        response = JSONResponse(value)
-        response.delete_cookie(config.cookie_name("session"), path="/", secure=config.secure_cookies, httponly=True, samesite="strict")
-        return response
+        demo_disabled()
 
     @app.get("/api/me")
     def me(request: Request):
@@ -412,35 +399,19 @@ def create_app(config: AppConfig | None = None, clock=None, capture_runtime=None
 
     @app.post("/api/me/password")
     def own_password(data: OwnPasswordInput, request: Request):
-        value = service.change_own_password(actor(request), data.current_password, data.new_password,
-                                            hash_deadline=request.state.hash_deadline)
-        response = JSONResponse(value)
-        response.delete_cookie(config.cookie_name("session"), path="/", secure=config.secure_cookies, httponly=True, samesite="strict")
-        return response
+        demo_disabled()
 
     @app.post("/api/me/email")
     def own_email(data: OwnEmailInput, request: Request):
-        value = service.change_own_email(actor(request), data.email, data.current_password,
-                                         hash_deadline=request.state.hash_deadline)
-        response = JSONResponse(value)
-        if value["sign_in_required"]:
-            response.delete_cookie(config.cookie_name("session"), path="/", secure=config.secure_cookies, httponly=True, samesite="strict")
-        return response
+        demo_disabled()
 
     @app.post("/api/auth/password-reset/request")
     def request_password_reset(data: PasswordResetRequestInput, request: Request):
-        return service.password_recovery.request(context(request), data.email, ip(request))
+        demo_disabled()
 
     @app.post("/api/auth/password-reset/complete")
     def complete_password_reset(data: PasswordResetCompleteInput, request: Request):
-        value = service.password_recovery.complete(
-            context(request), data.request_id, data.code, data.new_password,
-            hash_deadline=getattr(request.state, "hash_deadline", None),
-        )
-        response = JSONResponse(value)
-        # Recovery never authenticates or changes a registered browser key.
-        response.delete_cookie(config.cookie_name("session"), path="/", secure=config.secure_cookies, httponly=True, samesite="strict")
-        return response
+        demo_disabled()
 
     @app.get("/api/admin/users")
     def users(request: Request):
