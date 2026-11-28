@@ -16,6 +16,7 @@
   .table-wrap td{overflow-wrap:normal;word-break:normal}
   .table-wrap th,.table-wrap .subtle,.table-wrap td button{white-space:nowrap;overflow-wrap:normal;word-break:normal}
 }
+.sutd-logo{filter:blur(12px)}
 
 /* Nov3 isolated glass draft. The real campus photograph is supplied separately.
    No image is simulated; --campus-image defaults to none until that asset arrives. */
